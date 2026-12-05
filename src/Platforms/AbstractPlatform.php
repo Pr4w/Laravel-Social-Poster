@@ -799,6 +799,22 @@ abstract class AbstractPlatform implements SocialPlatform
      */
     final protected function mapError($response, ...$args): TemporaryException|PermanentException
     {
+        $exception = $this->unloggedError($response, ...$args);
+
+        $this->reportError($response, $exception);
+
+        return $exception;
+    }
+
+    /**
+     * mapError() without the log line (steps 1 to 3), for a caller that first
+     * decides whether the refusal is an error at all (a first comment whose
+     * post was deleted) and calls reportError() itself when it is.
+     *
+     * @param  mixed  $response
+     */
+    final protected function unloggedError($response, ...$args): TemporaryException|PermanentException
+    {
         $exception = $this->classifyError($response, ...$args);
 
         $identifiers = $this->errorIdentifiers($response);
@@ -821,8 +837,6 @@ abstract class AbstractPlatform implements SocialPlatform
                 $exception,
             );
         }
-
-        $this->reportError($response, $exception);
 
         return $exception;
     }

@@ -151,6 +151,9 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
     /** This run found the sent marker: an earlier attempt may have added the comment. Never serialized. */
     protected bool $recovering = false;
 
+    /** The credentials the last platform call of this run was made with (re-resolved). Never serialized. */
+    protected ?Credentials $usedCredentials = null;
+
     /**
      * @param  array<string, mixed>  $metadata
      */
@@ -361,6 +364,26 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
 
             return;
         } catch (SocialPosterException $e) {
+            // The post was deleted before its comment went out: nothing to
+            // add it to, and nothing to fix (no CommentFailed, no
+            // CredentialsRejected). A comment an earlier attempt may have
+            // added went with the post, so the sent marker goes too.
+            if ($e->parentDeleted()) {
+                if ($this->sameAccountAsDispatched()) {
+                    $this->forgetSent();
+                    $this->skip($events, CommentSkipped::REASON_POST_DELETED);
+
+                    return;
+                }
+
+                // The resolver now returns another account than the one the
+                // post went out with: its token cannot see that account's
+                // posts, which proves nothing about the post. Report the
+                // platform's refusal itself, as before the check existed.
+                $previous = $e->getPrevious();
+                $e = $previous instanceof SocialPosterException ? $previous : $e;
+            }
+
             if (! $this->isEarlierAttempt($e)) {
                 $this->settleSentMarker($e->possiblyPublished());
                 $this->reportFailure($this->flagPossiblyPublished($e, $e->possiblyPublished()), $events);
@@ -839,8 +862,42 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
         }
     }
 
+    /**
+     * Whether the credentials the platform was called with name the account
+     * the job was dispatched for: true unless both carry the driver's identity
+     * credential (account_id...) with different values. A dispatch by
+     * reference only cannot tell, and is trusted.
+     */
+    protected function sameAccountAsDispatched(): bool
+    {
+        if ($this->usedCredentials === null) {
+            return true;
+        }
+
+        try {
+            $driver = Container::getInstance()->make(SocialManager::class)->driver($this->platform->value);
+            $keys = $driver instanceof AbstractPlatform ? $driver->identityCredentialKeys() : [];
+        } catch (Throwable) {
+            return true;
+        }
+
+        foreach ($keys as $key) {
+            $dispatched = $this->credentials->get($key);
+            $used = $this->usedCredentials->get($key);
+
+            if (is_scalar($dispatched) && is_scalar($used) && trim((string) $dispatched) !== '' && trim((string) $used) !== ''
+                && trim((string) $dispatched) !== trim((string) $used)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     protected function context(Credentials $credentials): PreparedPost
     {
+        $this->usedCredentials = $credentials;
+
         return new PreparedPost($this->platform, $this->post ?? new SocialPost(metadata: $this->metadata), $credentials);
     }
 
@@ -881,7 +938,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
     public function __serialize(): array
     {
         $values = $this->serializeProperties();
-        unset($values["\0*\0runLock"], $values["\0*\0recovering"]);
+        unset($values["\0*\0runLock"], $values["\0*\0recovering"], $values["\0*\0usedCredentials"]);
 
         return $values;
     }

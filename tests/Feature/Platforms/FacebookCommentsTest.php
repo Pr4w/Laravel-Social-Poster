@@ -187,3 +187,56 @@ it('waits for a throttled comment lookup rather than posting blind', function ()
 
     Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
 });
+
+// --- A post deleted before its first comment -----------------------------------------
+
+const FB_OBJECT_MISSING = ['error' => [
+    'message' => "Unsupported get request. Object with ID '1029384756_555' does not exist, cannot be loaded due to missing permissions, or does not support this operation.",
+    'type' => 'GraphMethodException',
+    'code' => 100,
+    'error_subcode' => 33,
+    'fbtrace_id' => 'AQdeleted',
+]];
+
+it('gives up the comment of a deleted Page post without posting it', function () {
+    fbFake([
+        'GET *v25.0/'.FB_PARENT.'/comments*' => Http::response(FB_OBJECT_MISSING, 400),
+        'GET *v25.0/'.FB_PARENT.'?fields=id*' => Http::response(FB_OBJECT_MISSING, 400),
+        'GET *v25.0/'.FB_PAGE.'/posts?*' => Http::response(['data' => [['id' => FB_PAGE.'_1']]]),
+    ]);
+
+    expect(fn () => fbDriver()->addFirstComment(fbPost(), PostResult::success(Platform::Facebook, FB_PARENT), 'First!'))
+        ->toThrow(fn (PermanentException $e) => expect($e->parentDeleted())->toBeTrue()
+            ->and($e->reason)->toBe(FailureReason::NotFound)
+            ->and($e->context['post_id'])->toBe(FB_PARENT));
+
+    Http::assertSent(fn (Request $request) => $request->url() === 'https://graph.facebook.com/v25.0/'.FB_PAGE.'/posts?fields=id&limit=25');
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+});
+
+it('keeps the comment refusal of a Page post that still loads', function () {
+    fbFake([
+        'GET *v25.0/'.FB_PARENT.'/comments*' => Http::response(['data' => []]),
+        'POST *v25.0/'.FB_PARENT.'/comments' => Http::response(FB_OBJECT_MISSING, 400),
+        'GET *v25.0/'.FB_PARENT.'?fields=id*' => Http::response(['id' => FB_PARENT]),
+    ]);
+
+    expect(fn () => fbDriver()->addFirstComment(fbPost(), PostResult::success(Platform::Facebook, FB_PARENT), 'First!'))
+        ->toThrow(fn (PermanentException $e) => expect($e->parentDeleted())->toBeFalse()
+            ->and($e->reason)->toBe(FailureReason::InsufficientPermissions));
+
+    Http::assertNotSent(fn (Request $request) => str_contains($request->url(), '/posts?'));
+});
+
+it('keeps the comment refusal when the Page posts cannot be listed', function () {
+    fbFake([
+        'GET *v25.0/'.FB_PARENT.'/comments*' => Http::response(['data' => []]),
+        'POST *v25.0/'.FB_PARENT.'/comments' => Http::response(FB_OBJECT_MISSING, 400),
+        'GET *v25.0/'.FB_PARENT.'?fields=id*' => Http::response(FB_OBJECT_MISSING, 400),
+        'GET *v25.0/'.FB_PAGE.'/posts?*' => Http::response(fbFixture('permission_10'), 403),
+    ]);
+
+    expect(fn () => fbDriver()->addFirstComment(fbPost(), PostResult::success(Platform::Facebook, FB_PARENT), 'First!'))
+        ->toThrow(fn (PermanentException $e) => expect($e->parentDeleted())->toBeFalse()
+            ->and($e->reason)->toBe(FailureReason::InsufficientPermissions));
+});

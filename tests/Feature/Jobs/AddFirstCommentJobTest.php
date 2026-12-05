@@ -185,6 +185,14 @@ class UnreachableStore implements IdempotencyStore
     }
 }
 
+class OtherAccountResolver implements CredentialsResolver
+{
+    public function resolve(Platform $platform, Credentials $dispatched, array $metadata): Credentials
+    {
+        return $dispatched->with(['author' => 'urn:li:person:2']);
+    }
+}
+
 class CountingResolver implements CredentialsResolver
 {
     public static int $calls = 0;
@@ -653,6 +661,77 @@ it('flags the connection with CredentialsRejected when a comment is refused for 
     commentJob(key: 'key-3')->failed(new PermanentException('Comments are closed', Platform::LinkedIn, FailureReason::InvalidContent));
 
     expect(only($events, CredentialsRejected::class))->toHaveCount(2);
+});
+
+it('skips the comment of a post deleted before it went out, without CommentFailed or CredentialsRejected', function (bool $recovering) {
+    useCommentDriver();
+    useCommentQueue();
+    $events = listenAll();
+    $job = commentJob();
+
+    if ($recovering) {
+        Cache::put($job->sentMarkerKey(), 1, 3600);
+    }
+
+    FirstCommentDriver::$script = [new PermanentException(
+        'The post no longer exists.',
+        Platform::LinkedIn,
+        FailureReason::NotFound,
+        ['parent_deleted' => true, 'post_id' => 'post-1'],
+    )];
+
+    dispatch($job);
+    runQueue();
+
+    $skipped = only($events, CommentSkipped::class);
+
+    expect($skipped)->toHaveCount(1)
+        ->and($skipped[0]->reason)->toBe(CommentSkipped::REASON_POST_DELETED)
+        ->and($skipped[0]->metadata)->toBe(['record' => 9])
+        ->and(only($events, CommentFailed::class))->toBe([])
+        ->and(only($events, CredentialsRejected::class))->toBe([])
+        ->and(FirstCommentDriver::$calls)->toHaveCount(1)
+        ->and(Cache::has($job->sentMarkerKey()))->toBeFalse()
+        ->and(DB::table('jobs')->count())->toBe(0);
+})->with(['first attempt' => false, 'recovery' => true]);
+
+it('skips the comment of a deleted post without failing the job under comment_fail_jobs', function () {
+    config(['social.comment_fail_jobs' => true]);
+    useCommentDriver();
+    useCommentQueue();
+    $events = listenAll();
+    $failedJobs = new ArrayObject;
+    Event::listen(JobFailed::class, function ($event) use ($failedJobs) {
+        $failedJobs[] = $event;
+    });
+    FirstCommentDriver::$script = [new PermanentException('Gone', Platform::LinkedIn, FailureReason::NotFound, ['parent_deleted' => true])];
+
+    dispatch(commentJob());
+    runQueue();
+
+    expect(only($events, CommentSkipped::class))->toHaveCount(1)
+        ->and(only($events, CommentFailed::class))->toBe([])
+        ->and($failedJobs)->toHaveCount(0);
+});
+
+it('reports the platform refusal itself when the resolver now names another account', function () {
+    config(['social.credentials_resolver' => OtherAccountResolver::class]);
+    useCommentDriver();
+    useCommentQueue();
+    $events = listenAll();
+    $refusal = new PermanentException('Object does not exist or cannot be loaded', Platform::LinkedIn, FailureReason::InsufficientPermissions, ['http_status' => 400]);
+    FirstCommentDriver::$script = [new PermanentException('Gone', Platform::LinkedIn, FailureReason::NotFound, ['parent_deleted' => true], $refusal)];
+
+    dispatch(commentJob());
+    runQueue();
+
+    $failed = only($events, CommentFailed::class);
+
+    expect(only($events, CommentSkipped::class))->toBe([])
+        ->and($failed)->toHaveCount(1)
+        ->and($failed[0]->exception)->toBe($refusal)
+        ->and(only($events, CredentialsRejected::class))->toHaveCount(1)
+        ->and(FirstCommentDriver::$calls[0]['context']->credentials->get('author'))->toBe('urn:li:person:2');
 });
 
 it('adds the comment to a parent that was still processing when the publish returned', function () {

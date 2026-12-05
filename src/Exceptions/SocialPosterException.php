@@ -55,6 +55,16 @@ abstract class SocialPosterException extends RuntimeException
         return $this;
     }
 
+    /**
+     * True when a first comment failed because its post no longer exists
+     * (deleted after it was published): the comment job reports it as
+     * CommentSkipped with reason post_deleted, not as a failure.
+     */
+    public function parentDeleted(): bool
+    {
+        return ($this->context['parent_deleted'] ?? false) === true;
+    }
+
     /** True when the failed call may still have created the post on the platform. */
     public function possiblyPublished(): bool
     {

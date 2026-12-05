@@ -1936,7 +1936,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             );
         }
 
-        if (($existing = $this->findComment($context, $mediaId, $text)) !== null) {
+        if (($existing = $this->findComment($context, $mediaId, $text, $parent)) !== null) {
             return new CommentResult($existing, null, ['media_id' => $mediaId, 'recovered' => true]);
         }
 
@@ -1945,7 +1945,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         ]);
 
         if (! $this->ok($response)) {
-            throw $this->mapError($response, $context);
+            throw $this->commentRefusal($context, $parent, $response, $context);
         }
 
         $id = $response->json('id');
@@ -1969,9 +1969,11 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
      * IGSID, so it may not be). A comment whose author is not shown at all is
      * matched on its text alone. A throttle or an outage is thrown, so the job
      * retries instead of commenting blind; a refused read proves nothing
-     * either way and lets the comment go out, as it did before the lookup.
+     * either way and lets the comment go out, as it did before the lookup,
+     * unless the refusal is a deleted post (commentRefusal()), thrown so the
+     * comment is not tried at all.
      */
-    protected function findComment(PreparedPost $context, string $mediaId, string $text): ?string
+    protected function findComment(PreparedPost $context, string $mediaId, string $text, ?PostResult $parent = null): ?string
     {
         $response = $this->http($context)->get($this->graphUrl($context, rawurlencode($mediaId).'/comments'), [
             'fields' => 'id,text,timestamp,from,user',
@@ -1979,9 +1981,9 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         ]);
 
         if (! $this->ok($response)) {
-            $error = $this->mapError($response, $context);
+            $error = $this->commentRefusal($context, $parent ?? PostResult::success(Platform::Instagram, $mediaId), $response, $context);
 
-            if ($error instanceof TemporaryException) {
+            if ($error instanceof TemporaryException || $error->parentDeleted()) {
                 throw $error;
             }
 

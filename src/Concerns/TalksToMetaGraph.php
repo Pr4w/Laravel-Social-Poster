@@ -2,11 +2,16 @@
 
 namespace SocialPoster\Concerns;
 
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\Log;
 use SocialPoster\Enums\FailureReason;
+use SocialPoster\Enums\Platform;
 use SocialPoster\Exceptions\PermanentException;
 use SocialPoster\Exceptions\TemporaryException;
 use SocialPoster\Support\RetryAfter;
+use SocialPoster\ValueObjects\PostResult;
 use SocialPoster\ValueObjects\PreparedPost;
+use Throwable;
 
 /**
  * Shared plumbing for the Meta Graph family (Facebook, Instagram, Threads).
@@ -177,7 +182,7 @@ trait TalksToMetaGraph
             $permalink = $response->json($field);
 
             return is_string($permalink) && $permalink !== '' ? $permalink : null;
-        } catch (\Throwable) {
+        } catch (Throwable) {
             return null;
         }
     }
@@ -203,7 +208,7 @@ trait TalksToMetaGraph
 
         try {
             $body = $response->json();
-        } catch (\Throwable) {
+        } catch (Throwable) {
             // Non-JSON body (an HTML 502 from a proxy).
         }
 
@@ -374,7 +379,7 @@ trait TalksToMetaGraph
         foreach (['X-Business-Use-Case-Usage', 'X-App-Usage'] as $header) {
             try {
                 $value = (string) $response->header($header);
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 continue;
             }
 
@@ -392,5 +397,185 @@ trait TalksToMetaGraph
         $max = $minutes === [] ? 0.0 : max($minutes);
 
         return $max > 0 ? (int) ceil($max * 60) : null;
+    }
+
+    // --- First comment under a deleted post ------------------------------------------
+
+    /** Seconds each read of postWasDeleted() may take: the comment job's timeout budgets three calls. */
+    protected const DELETED_CHECK_TIMEOUT = 15;
+
+    /** How many of the account's newest posts postWasDeleted() reads to see whether the post is among them. */
+    protected const DELETED_CHECK_LISTING = 25;
+
+    /**
+     * The exception for a refused first-comment call (the comment itself, or
+     * the lookup before it) under $parent: parentDeletedError() when the post
+     * was deleted in the meantime (postWasDeleted()), else the refusal, logged
+     * as mapError() logs it. A deleted post is not an error: it is logged at
+     * info level only, and the comment job reports it as CommentSkipped
+     * (post_deleted) instead of CommentFailed and CredentialsRejected.
+     *
+     * @param  mixed  $response  The refused answer.
+     * @param  mixed  ...$args  Forwarded to classifyError(), as mapError() does.
+     */
+    protected function commentRefusal(PreparedPost $post, PostResult $parent, $response, ...$args): TemporaryException|PermanentException
+    {
+        $error = $this->unloggedError($response, ...$args);
+
+        if ($this->postWasDeleted($post, $parent, $response, $error)) {
+            return $this->parentDeletedError(trim((string) $parent->platformPostId), $error);
+        }
+
+        $this->reportError($response, $error);
+
+        return $error;
+    }
+
+    /**
+     * Whether the post a first comment goes under was deleted, once the
+     * comment (or its lookup) was refused the way Graph refuses a node that
+     * does not exist (graphCannotLoad(): code 100 subcode 33, Threads' code 24
+     * subcode 4279009, a Graph 404), or with a permanent NotFound.
+     *
+     * Graph gives that same answer for a deleted post and for a post the token
+     * may not read, so the refusal alone does not tell. Two reads settle it:
+     * the post (GET /{id}?fields=id) and the account's newest posts
+     * (GET /{account_id}/{ownPostsEdge()}?fields=id&limit=25). The post is gone
+     * only when the post read is refused the same way while the same token
+     * lists the account's posts, and the post is not among them. Anything else
+     * keeps the refusal as it is: the post loads or is listed, the list is
+     * refused, a throttle or outage on either read, a network error, no
+     * account_id.
+     *
+     * Not checked at all, so the refusal stays as it was: a parent still
+     * processing when the publish returned (a Facebook Reel may not load
+     * until it is ready), and any other refusal (token, throttle, outage,
+     * content, an explicit permission error such as codes 10 and 200), which
+     * costs no extra call. Each read is capped at DELETED_CHECK_TIMEOUT
+     * seconds and neither is logged.
+     *
+     * @param  mixed  $response  The refused answer.
+     */
+    protected function postWasDeleted(PreparedPost $post, PostResult $parent, $response, TemporaryException|PermanentException $refusal): bool
+    {
+        $parentId = trim((string) $parent->platformPostId);
+        $account = $post->credentials->get('account_id');
+
+        if ($parentId === '' || $parent->isProcessing() || ! is_scalar($account) || trim((string) $account) === '') {
+            return false;
+        }
+
+        $mayMeanDeleted = $this->graphCannotLoad($response)
+            || ($refusal instanceof PermanentException && $refusal->reason === FailureReason::NotFound);
+
+        if (! $mayMeanDeleted) {
+            return false;
+        }
+
+        try {
+            $base = rtrim($this->graphBaseFor($post), '/');
+            $read = $this->http($post)->timeout(static::DELETED_CHECK_TIMEOUT)->get($base.'/'.rawurlencode($parentId), ['fields' => 'id']);
+
+            if (! $this->graphCannotLoad($read)) {
+                return false;
+            }
+
+            $listing = $this->http($post)->timeout(static::DELETED_CHECK_TIMEOUT)->get(
+                $base.'/'.rawurlencode(trim((string) $account)).'/'.$this->ownPostsEdge(),
+                ['fields' => 'id', 'limit' => static::DELETED_CHECK_LISTING],
+            );
+        } catch (ConnectionException) {
+            return false;
+        }
+
+        if (! $this->ok($listing)) {
+            return false;
+        }
+
+        $items = $listing->json('data');
+
+        foreach (is_array($items) ? $items : [] as $item) {
+            $id = is_array($item) ? ($item['id'] ?? null) : null;
+
+            if ((is_string($id) || is_int($id)) && trim((string) $id) === $parentId) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** The edge listing the account's own posts: Instagram media, Facebook Page posts, Threads threads. */
+    protected function ownPostsEdge(): string
+    {
+        return match ($this->platform()) {
+            Platform::Facebook => 'posts',
+            Platform::Threads => 'threads',
+            default => 'media',
+        };
+    }
+
+    /**
+     * Whether Graph answered that the node does not exist: code 100 with
+     * subcode 33 ("does not exist, cannot be loaded due to missing
+     * permissions, or does not support this operation"), Threads' code 24
+     * with subcode 4279009 ("The requested resource does not exist"), or a
+     * 404 with a Graph error body. Any other code 100 (an invalid parameter,
+     * "an unexpected error has occurred") is not that answer.
+     *
+     * @param  mixed  $response
+     */
+    protected function graphCannotLoad($response): bool
+    {
+        if ($this->ok($response)) {
+            return false;
+        }
+
+        ['code' => $code, 'subcode' => $subcode, 'error' => $error] = $this->metaErrorParts($response);
+
+        return ($code === 100 && $subcode === 33)
+            || ($code === 24 && $subcode === 4279009)
+            || ((int) $response->status() === 404 && $error !== []);
+    }
+
+    /**
+     * NotFound with context parent_deleted = true (SocialPosterException::
+     * parentDeleted()): the comment job reports it as CommentSkipped with
+     * reason post_deleted. The platform's refusal is kept as the previous
+     * exception, and logged at info level.
+     */
+    protected function parentDeletedError(string $parentId, TemporaryException|PermanentException $refusal): PermanentException
+    {
+        $platform = $this->platform();
+        $context = array_intersect_key($refusal->context, array_flip(['http_status', 'code', 'subcode', 'fbtrace_id', 'trace_id']));
+
+        $this->logParentDeleted($parentId, $context);
+
+        return new PermanentException(
+            'The '.ucfirst($platform->value)." post {$parentId} no longer exists (it was deleted before its first comment went out), so the comment was not added.",
+            $platform,
+            FailureReason::NotFound,
+            ['parent_deleted' => true, 'post_id' => $parentId, 'operation' => 'comment'] + $context,
+            $refusal,
+        );
+    }
+
+    /** @param array<string, mixed> $context */
+    protected function logParentDeleted(string $parentId, array $context): void
+    {
+        if (! (bool) config('social.error_logging', true)) {
+            return;
+        }
+
+        try {
+            $channel = config('social.error_log_channel');
+
+            Log::channel(is_string($channel) && $channel !== '' ? $channel : null)->info(
+                '[SocialPoster] '.$this->platform()->value.': the post was deleted before its first comment went out; the comment is skipped.',
+                ['platform' => $this->platform()->value, 'post_id' => $parentId] + $context,
+            );
+        } catch (Throwable) {
+            // Logging never masks the outcome.
+        }
     }
 }

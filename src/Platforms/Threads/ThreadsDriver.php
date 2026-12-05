@@ -1227,7 +1227,7 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment
         ]);
 
         if (! $this->ok($response)) {
-            throw $this->forReply($this->mapError($response));
+            throw $this->forReply($this->commentRefusal($context, $parent, $response));
         }
 
         $container = $this->requireId($response, 'reply container');

@@ -466,3 +466,49 @@ it('checks credentials before replying', function () {
     expect($e->reason)->toBe(FailureReason::Misconfigured);
     Http::assertNothingSent();
 });
+
+// --- A post deleted before its first comment -----------------------------------------
+
+it('gives up the reply to a deleted post, which Threads answers with Media Not Found', function () {
+    K::fake([
+        'POST 1784/threads' => [K::error('media-not-found-4279009')],
+        'GET 17890001' => [K::json(['error' => ['message' => 'Unsupported get request.', 'type' => 'THApiException', 'code' => 100, 'error_subcode' => 33]], 400)],
+        'GET 1784/threads' => [['data' => [['id' => '17890002']]]],
+    ]);
+
+    $e = K::catch(fn () => K::driver()->addFirstComment(K::post(), parentPost(), 'Hi'));
+
+    expect($e)->toBeInstanceOf(PermanentException::class)
+        ->and($e->parentDeleted())->toBeTrue()
+        ->and($e->reason)->toBe(FailureReason::NotFound)
+        ->and($e->getPrevious())->toBeInstanceOf(TemporaryException::class)
+        ->and(K::routes())->toBe(['POST 1784/threads', 'GET 17890001', 'GET 1784/threads']);
+});
+
+it('reads nothing more when threads_publish answers Media Not Found (the reply container, not the post)', function () {
+    K::fake([
+        'POST 1784/threads' => [['id' => 'R1']],
+        'GET R1' => [['status' => 'FINISHED']],
+        'POST 1784/threads_publish' => [K::error('media-not-found-4279009')],
+        'GET 17890001' => [K::json(['error' => ['message' => 'Unsupported get request.', 'code' => 100, 'error_subcode' => 33]], 400)],
+        'GET 1784/threads' => [['data' => []]],
+    ]);
+
+    $e = K::catch(fn () => K::driver()->addFirstComment(K::post(), parentPost(), 'Hi'));
+
+    expect($e)->toBeInstanceOf(TemporaryException::class)
+        ->and(K::sent('GET 17890001'))->toBe([]);
+});
+
+it('still retries Media Not Found when the post it replies to loads', function () {
+    K::fake([
+        'POST 1784/threads' => [K::error('media-not-found-4279009')],
+        'GET 17890001' => [['id' => '17890001']],
+    ]);
+
+    $e = K::catch(fn () => K::driver()->addFirstComment(K::post(), parentPost(), 'Hi'));
+
+    expect($e)->toBeInstanceOf(TemporaryException::class)
+        ->and($e->retryAfter)->toBe(30)
+        ->and(K::routes())->toBe(['POST 1784/threads', 'GET 17890001']);
+});

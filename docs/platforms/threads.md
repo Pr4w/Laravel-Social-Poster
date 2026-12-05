@@ -457,7 +457,7 @@ The context holds `code`, `subcode`, `type`, `is_transient`, `error_user_title`,
 | Threads answer | Exception | `FailureReason` | Retry / action |
 |---|---|---|---|
 | Subcode 2207003 or 4279004 (media still downloading, carousel item not ready) | Temporary | `ServerError` | After 60 s |
-| Subcode 4279009, code 24 "Media Not Found" (container published before it is ready) | Temporary | `ServerError` | After 30 s. An unknown `creation_id` or `reply_to_id` fails the same way; `social.tries` bounds it |
+| Subcode 4279009, code 24 "Media Not Found" (container published before it is ready) | Temporary | `ServerError` | After 30 s. An unknown `creation_id` fails the same way; `social.tries` bounds it. On a reply, the post it answers is checked first: a deleted one ends the reply with `CommentSkipped` (`post_deleted`) |
 | `THREADS_API__LINK_LIMIT_EXCEEDED` anywhere in the body | Permanent | `InvalidContent` | Context `link_limit_exceeded = true`. Remove links |
 | Raw message contains "unexpected error has occurred" | Temporary | `ServerError` | After 90 s |
 | Codes 102/190, subcodes 458/459/460/463/464/467/492, "Error validating access token", "has not authorized application" | Permanent | `InvalidToken` (459/464: `AccountRestricted`; 492: `InsufficientPermissions`) | Reconnect. Context `terminal` is true for 458/460/463/467/492. A non-terminal one (`reresolvable`) is retried once with re-resolved credentials when a custom `CredentialsResolver` is bound |

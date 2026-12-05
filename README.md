@@ -762,7 +762,7 @@ an event queued by an older release unserialises with the new properties at thei
 | `CredentialsRejected` | A failure that needs a reconnect | `platform`, `accountKey`, `reason`, `terminal`, `metadata`, `errorSummary` |
 | `CommentPublished` | The first comment was added (or found already there) | `platform`, `postId`, `commentId`, `metadata`, `url`, `payload` |
 | `CommentFailed` | The first comment could not be added after its retries | `platform`, `postId`, `exception`, `metadata`, `attempt`; `errorSummary()` |
-| `CommentSkipped` | A first comment was requested but deliberately not attempted | `platform`, `postId`, `reason`, `metadata` |
+| `CommentSkipped` | A first comment was requested but deliberately not attempted, or given up because the post was deleted (`post_deleted`) | `platform`, `postId`, `reason`, `metadata` |
 
 **Counting attempts.** A publish runs as several steps (upload, processing waits, the create), and
 `attempt` is the attempt of the current step: it starts at 1 again on every step. For the publish as a
@@ -815,8 +815,11 @@ step once the post is live, so a comment never delays or fails the post.
   token or permission was refused); `social.comment_fail_jobs` also fails the job in the queue.
 - `CommentSkipped::$reason` is one of `unsupported`, `story`, `missing_scope`, `empty`, `no_post_id`
   (a recovered post whose id is unknown), `scheduled` (scheduled, draft or private), `already_done`
-  (a replay of a comment already recorded) and `account_mismatch` (a reconcile replay with another
-  account's credentials).
+  (a replay of a comment already recorded), `account_mismatch` (a reconcile replay with another
+  account's credentials) and `post_deleted` (the post was deleted before its comment went out, or
+  is otherwise no longer available to the account, e.g. removed by Meta: Instagram, Facebook and
+  Threads check it when the comment is refused, and report no `CommentFailed` or
+  `CredentialsRejected`).
 - The comment is recorded under `{key}:comment` and never sent twice by a replay. When an attempt's
   answer was lost (a connection dropped after sending, a 5xx, a worker killed mid-call), the next
   attempt is a recovery: the driver gets the parent with `payload['_recovering'] = true` and checks

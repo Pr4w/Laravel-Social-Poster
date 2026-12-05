@@ -1919,7 +1919,7 @@ class FacebookDriver extends AbstractPlatform implements SupportsComments, Suppo
             );
         }
 
-        if (($existing = $this->findComment($context, $postId, $text)) !== null) {
+        if (($existing = $this->findComment($context, $postId, $text, $parent)) !== null) {
             return new CommentResult(
                 $existing,
                 $this->absoluteUrl($this->graphPermalink($context, $existing)),
@@ -1932,7 +1932,7 @@ class FacebookDriver extends AbstractPlatform implements SupportsComments, Suppo
         ]);
 
         if (! $this->ok($response)) {
-            throw $this->mapError($response);
+            throw $this->commentRefusal($context, $parent, $response);
         }
 
         $id = $this->requireId($response, 'comment', 'id', ambiguous: true);
@@ -1946,9 +1946,11 @@ class FacebookDriver extends AbstractPlatform implements SupportsComments, Suppo
      * null. A comment whose author is not shown is matched on its text alone.
      * A throttle or an outage is thrown, so the job retries instead of
      * commenting blind; a refused read (permissions) proves nothing either way
-     * and lets the comment go out, as it did before the lookup existed.
+     * and lets the comment go out, as it did before the lookup existed,
+     * unless the refusal is a deleted post (commentRefusal()), thrown so the
+     * comment is not tried at all.
      */
-    protected function findComment(PreparedPost $context, string $postId, string $text): ?string
+    protected function findComment(PreparedPost $context, string $postId, string $text, ?PostResult $parent = null): ?string
     {
         $response = $this->http($context)->get($this->node($context, $postId).'/comments', [
             'fields' => 'id,message,from,created_time',
@@ -1958,9 +1960,9 @@ class FacebookDriver extends AbstractPlatform implements SupportsComments, Suppo
         ]);
 
         if (! $this->ok($response)) {
-            $error = $this->mapError($response);
+            $error = $this->commentRefusal($context, $parent ?? PostResult::success(Platform::Facebook, $postId), $response);
 
-            if ($error instanceof TemporaryException) {
+            if ($error instanceof TemporaryException || $error->parentDeleted()) {
                 throw $error;
             }
 

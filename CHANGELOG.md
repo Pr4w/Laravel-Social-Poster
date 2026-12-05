@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.1.10] - 2026-12-05
+
+### Added
+
+- `CommentSkipped::REASON_POST_DELETED` (`post_deleted`) and `SocialPosterException::parentDeleted()`
+  (context `parent_deleted = true`), for a first comment whose post was deleted before it went out.
+
+### Fixed
+
+- A first comment on an Instagram, Facebook or Threads post deleted before the comment went out was
+  reported as a missing permission: `CommentFailed` with `InsufficientPermissions`, plus
+  `CredentialsRejected`, and two `API error` lines at error level (on Threads, the reply's "Media Not
+  Found" was retried five times instead). Graph answers a deleted post and a post the token may not
+  read the same way: code 100 with subcode 33, code 24 with subcode 4279009 on a Threads reply. When a
+  comment or its lookup gets that answer (or a permanent `NotFound`), the driver now reads the post and
+  the account's 25 newest posts, each read capped at 15 s. Only when the post read gets the same answer
+  while the account's posts are listed, without the post among them, is the post taken as deleted: the
+  comment is not sent, the comment job dispatches `CommentSkipped` with `post_deleted` and nothing
+  else, and one line is logged at info level. Any other answer keeps the refusal as before, and a
+  parent still processing (a Facebook Reel) is never checked. When the re-resolved credentials name
+  another account than the dispatched ones, the job reports the refusal itself, as before.
+
 ## [1.1.9] - 2026-11-26
 
 ### Added
@@ -449,6 +471,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.1.10]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.9...v1.1.10
 [1.1.9]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.8...v1.1.9
 [1.1.8]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.7...v1.1.8
 [1.1.7]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.6...v1.1.7

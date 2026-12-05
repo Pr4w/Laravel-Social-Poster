@@ -6,9 +6,11 @@ use const SocialPoster\Tests\Fixtures\Instagram\FB_HOST;
 use const SocialPoster\Tests\Fixtures\Instagram\IG_ACCOUNT;
 use const SocialPoster\Tests\Fixtures\Instagram\IG_HOST;
 
+use Closure;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use SocialPoster\Capabilities\CommentRules;
 use SocialPoster\Contracts\SupportsComments;
 use SocialPoster\Contracts\SupportsFirstComment;
@@ -273,7 +275,114 @@ it('still comments when the lookup is refused, as before the lookup existed', fu
     igFake([
         'GET /m1/comments' => igErr($fixture),
         'POST /m1/comments' => igRes(['id' => 'c-new']),
+        // object_missing could be a deleted post: the post is read, and loads.
+        'GET /m1' => igRes(['id' => 'm1']),
     ]);
 
     expect(igDriver()->addFirstComment(igPost(), igParent('m1'), 'Hello')->id)->toBe('c-new');
 })->with(['invalid_parameter', 'object_missing', 'permission']);
+
+// --- A post deleted before its first comment -----------------------------------------
+
+it('gives up the comment of a deleted post without posting it or logging an error', function () {
+    config(['social.error_logging' => true]);
+    $log = Log::spy();
+    $log->shouldReceive('channel')->andReturn($log);
+    igFake([
+        'GET /m1/comments' => igErr('object_missing'),
+        'GET /m1' => igErr('object_missing'),
+        'GET /'.IG_ACCOUNT.'/media' => igRes(['data' => [['id' => 'm0']]]),
+    ]);
+
+    $e = igCatch(fn () => igDriver()->addFirstComment(igPost(), igParent('m1'), 'Hello'));
+
+    expect($e)->toBeInstanceOf(PermanentException::class)
+        ->and($e->reason)->toBe(FailureReason::NotFound)
+        ->and($e->parentDeleted())->toBeTrue()
+        ->and($e->needsReconnect())->toBeFalse()
+        ->and($e->context)->toMatchArray(['post_id' => 'm1', 'operation' => 'comment', 'code' => 100, 'subcode' => 33])
+        ->and($e->getPrevious())->toBeInstanceOf(PermanentException::class)
+        ->and($e->getPrevious()->reason)->toBe(FailureReason::InsufficientPermissions)
+        ->and(igSent('GET /m1')[0]->url())->toBe(FB_HOST.'/m1?fields=id')
+        ->and(igSent('GET /'.IG_ACCOUNT.'/media')[0]->url())->toBe(FB_HOST.'/'.IG_ACCOUNT.'/media?fields=id&limit=25');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+    Log::shouldNotHaveReceived('error');
+    Log::shouldNotHaveReceived('warning');
+    Log::shouldHaveReceived('info')->once()->withArgs(fn (string $message, array $context) => str_contains($message, 'deleted before its first comment')
+        && $context['platform'] === 'instagram' && $context['post_id'] === 'm1' && $context['subcode'] === 33);
+});
+
+it('gives up the comment when the post is deleted between the lookup and the comment', function () {
+    igFake([
+        'GET /m1/comments' => igRes(['data' => []]),
+        'POST /m1/comments' => igErr('object_missing'),
+        'GET /m1' => igErr('object_missing'),
+        'GET /'.IG_ACCOUNT.'/media' => igRes(['data' => []]),
+    ]);
+
+    $e = igCatch(fn () => igDriver()->addFirstComment(igPost(), igParent('m1'), 'Hello'));
+
+    expect($e)->toBeInstanceOf(PermanentException::class)->and($e->parentDeleted())->toBeTrue();
+});
+
+it('keeps the refusal when the post still loads or the token cannot list the account\'s media', function (Closure $post, Closure $media) {
+    config(['social.error_logging' => true]);
+    $log = Log::spy();
+    $log->shouldReceive('channel')->andReturn($log);
+    igFake([
+        'GET /m1/comments' => igErr('object_missing'),
+        'POST /m1/comments' => igErr('object_missing'),
+        'GET /m1' => $post,
+        'GET /'.IG_ACCOUNT.'/media' => $media,
+    ]);
+
+    $e = igCatch(fn () => igDriver()->addFirstComment(igPost(), igParent('m1'), 'Hello'));
+
+    expect($e)->toBeInstanceOf(PermanentException::class)
+        ->and($e->reason)->toBe(FailureReason::InsufficientPermissions)
+        ->and($e->parentDeleted())->toBeFalse()
+        ->and(igSent('POST /m1/comments'))->toHaveCount(1);
+
+    // The lookup's refusal and the comment's, as before.
+    Log::shouldHaveReceived('error')->twice();
+    Log::shouldNotHaveReceived('info');
+})->with([
+    'the post loads' => [igRes(['id' => 'm1']), igRes(['data' => []])],
+    'the post is still listed' => [igErr('object_missing'), igRes(['data' => [['id' => 'm2'], ['id' => 'm1']]])],
+    'the media list is refused' => [igErr('object_missing'), igErr('object_missing')],
+    'the media list is throttled' => [igErr('object_missing'), igErr('app_throttle')],
+    'the post read is throttled' => [igErr('app_throttle'), igRes(['data' => []])],
+    'the post read hits a Meta outage (code 100)' => [igErr('unexpected_error'), igRes(['data' => []])],
+    'the post read is an invalid parameter (code 100)' => [igErr('invalid_parameter'), igRes(['data' => []])],
+]);
+
+it('checks nothing more for a refusal a deleted post cannot cause', function (string $fixture) {
+    igFake([
+        'GET /m1/comments' => igRes(['data' => []]),
+        'POST /m1/comments' => igErr($fixture),
+        'GET /m1' => igErr('object_missing'),
+        'GET /'.IG_ACCOUNT.'/media' => igRes(['data' => []]),
+    ]);
+
+    $e = igCatch(fn () => igDriver()->addFirstComment(igPost(), igParent('m1'), 'Hello'));
+
+    expect($e->parentDeleted())->toBeFalse()
+        ->and(igSent('GET /m1'))->toBe([])
+        ->and(igSent('GET /'.IG_ACCOUNT.'/media'))->toBe([]);
+})->with(['comment_permission', 'permission', 'password_changed', 'app_throttle', 'graph_503', 'spam_block', 'invalid_parameter', 'unexpected_error', 'reduce_data', 'media_not_found']);
+
+it('never takes a post still processing for a deleted one', function () {
+    igFake([
+        'GET /m1/comments' => igErr('object_missing'),
+        'POST /m1/comments' => igErr('object_missing'),
+        'GET /m1' => igErr('object_missing'),
+        'GET /'.IG_ACCOUNT.'/media' => igRes(['data' => []]),
+    ]);
+
+    $e = igCatch(fn () => igDriver()->addFirstComment(igPost(), igParent('m1', PostResult::STATE_PROCESSING), 'Hello'));
+
+    expect($e->parentDeleted())->toBeFalse()
+        ->and($e->reason)->toBe(FailureReason::InsufficientPermissions)
+        ->and(igSent('GET /m1'))->toBe([]);
+});

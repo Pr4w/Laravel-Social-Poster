@@ -5,9 +5,10 @@ namespace SocialPoster\Events;
 use SocialPoster\Enums\Platform;
 
 /**
- * A first comment was requested but deliberately not attempted. Before 1.1 these
- * cases were silent; now an app can record why (for example "posted without the
- * comment: stories cannot take comments").
+ * A first comment was requested but deliberately not attempted, or given up
+ * because its post is gone (REASON_POST_DELETED). Before 1.1 these cases were
+ * silent; now an app can record why (for example "posted without the comment:
+ * stories cannot take comments").
  *
  * $reason is one of the REASON_* constants. More may be added in minor releases.
  */
@@ -44,6 +45,12 @@ class CommentSkipped
     public const REASON_ACCOUNT_MISMATCH = 'account_mismatch';
 
     /**
+     * The post was deleted on the platform before its first comment went out
+     * (Instagram, Facebook and Threads check it when the comment is refused).
+     */
+    public const REASON_POST_DELETED = 'post_deleted';
+
+    /**
      * @param  ?string  $postId  The parent post id, or null when there is none (REASON_NO_POST_ID).
      * @param  string  $reason  One of the REASON_* constants.
      * @param  array<string, mixed>  $metadata  Caller correlation data from ->withMetadata().
@@ -67,6 +74,7 @@ class CommentSkipped
             self::REASON_SCHEDULED,
             self::REASON_ALREADY_DONE,
             self::REASON_ACCOUNT_MISMATCH,
+            self::REASON_POST_DELETED,
         ];
     }
 }
