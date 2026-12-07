@@ -138,6 +138,12 @@ return [
     // reply-status waits and 60 s (about 390 s by default).
     'comment_timeout' => env('SOCIAL_COMMENT_TIMEOUT'),
 
+    // Threads (->withThread()): seconds before the first reply and between
+    // two replies, and the most replies validation accepts. Each reply is a
+    // job of its own, retried with the comment settings above.
+    'thread_delay' => env('SOCIAL_THREAD_DELAY', 0),
+    'thread_max_replies' => 25,
+
     /*
     |--------------------------------------------------------------------------
     | Timeouts (seconds)

@@ -27,6 +27,7 @@ use SocialPoster\Contracts\PlatformOptions;
 use SocialPoster\Contracts\SocialPlatform;
 use SocialPoster\Contracts\SupportsComments;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Events\CommentFailed;
@@ -38,6 +39,8 @@ use SocialPoster\Events\PostProcessing;
 use SocialPoster\Events\PostPublished;
 use SocialPoster\Events\PostQueued;
 use SocialPoster\Events\PostRetrying;
+use SocialPoster\Events\ThreadReplyFailed;
+use SocialPoster\Events\ThreadReplySkipped;
 use SocialPoster\Exceptions\PermanentException;
 use SocialPoster\Exceptions\SocialPosterException;
 use SocialPoster\Exceptions\TemporaryException;
@@ -45,6 +48,7 @@ use SocialPoster\Exceptions\UnsupportedPlatformException;
 use SocialPoster\Exceptions\ValidationException;
 use SocialPoster\Idempotency\KeyCollisionException;
 use SocialPoster\Jobs\AddFirstCommentJob;
+use SocialPoster\Jobs\AddThreadReplyJob;
 use SocialPoster\Jobs\PublishToConnectionJob;
 use SocialPoster\Platforms\AbstractPlatform;
 use SocialPoster\Resolvers\IdentityCredentialsResolver;
@@ -103,6 +107,9 @@ class PostBuilder
     protected array $metadata = [];
 
     protected ?string $comment = null;
+
+    /** @var list<string> */
+    protected array $thread = [];
 
     protected ?string $idempotencyKey = null;
 
@@ -292,6 +299,39 @@ class PostBuilder
     }
 
     /**
+     * Chain replies under the post, in order, as a thread ("1/5", "2/5"...):
+     * the first answers the post, each next one the reply before it. Takes
+     * effect on platforms with threads (X, Bluesky, Threads), where it is
+     * posted instead of the first comment (CommentSkipped, reason thread);
+     * elsewhere ThreadReplySkipped (unsupported) says why, and the first
+     * comment goes out as usual.
+     *
+     * Each reply is its own step once the post is live, validated like a
+     * first comment, retried alone and recorded alone: a reply that fails
+     * stops the thread there (ThreadReplyFailed) without touching the ones
+     * before it, and a publish dispatched again with the same idempotency key
+     * resumes at that reply. Outcomes: ThreadReplyPublished per reply,
+     * ThreadReplyFailed / ThreadReplySkipped when the thread stops early. An
+     * empty list removes the thread.
+     *
+     * @param  array<int, string>  $replies
+     *
+     * @throws InvalidArgumentException When a reply is not a string.
+     */
+    public function withThread(array $replies): static
+    {
+        foreach ($replies as $reply) {
+            if (! is_string($reply)) {
+                throw new InvalidArgumentException('withThread() takes strings, got '.get_debug_type($reply).'.');
+            }
+        }
+
+        $this->thread = array_values($replies);
+
+        return $this;
+    }
+
+    /**
      * Set a stable idempotency key for this post, tying duplicate protection to
      * your own identifier (e.g. "schedule:10"). The key is combined with each
      * platform and account, computed once per call, and carried by every job:
@@ -390,11 +430,13 @@ class PostBuilder
 
         foreach ($this->prepareTargets(false) as $value => $target) {
             $warning = $target['driver'] !== null ? $this->unidentifiedAccountWarning($target['driver'], $target['post']) : null;
+            $warnings = ($warning !== null ? ['idempotency' => [$warning]] : [])
+                + ($target['driver'] !== null ? $this->threadWarnings($target['driver'], $target['post']) : []);
 
             $results[$value] = new ValidationResult(
                 $target['platform'],
                 $this->validationErrors($target),
-                new MessageBag($warning !== null ? ['idempotency' => [$warning]] : []),
+                new MessageBag($warnings),
             );
         }
 
@@ -626,6 +668,7 @@ class PostBuilder
         $this->title = $post->title;
         $this->metadata = $post->metadata;
         $this->comment = $post->comment;
+        $this->thread = $post->thread;
         $this->platformOptions = $post->platformOptions();
         $this->options = $post->options;
 
@@ -718,6 +761,7 @@ class PostBuilder
             $this->metadata,
             $this->comment,
             $this->platformOptions,
+            $this->thread,
         );
     }
 
@@ -764,9 +808,86 @@ class PostBuilder
             return new MessageBag(['platform' => ["Validation could not run for {$target['platform']->value}: ".$e->getMessage()]]);
         }
 
-        $this->validateComment($target['driver'], $target['post'], $errors);
+        if ($target['driver'] instanceof SupportsThreads && $target['post']->thread() !== []) {
+            // The thread replaces the first comment here: the comment's checks
+            // (the driver's own included) do not apply to text never sent.
+            $errors->forget('comment');
+        } else {
+            $this->validateComment($target['driver'], $target['post'], $errors);
+        }
+
+        $this->validateThread($target['driver'], $target['post'], $errors);
 
         return $errors;
+    }
+
+    /**
+     * Check every reply of the thread against the driver's CommentRules, and
+     * their number against social.thread_max_replies (25), before anything is
+     * published. Errors go under 'thread' (the count) and 'thread.{index}'
+     * (0-based). A platform without threads is not an error: validate() warns
+     * about it and the publish skips the thread.
+     */
+    protected function validateThread(SocialPlatform $driver, PreparedPost $post, MessageBag $errors): void
+    {
+        $thread = $post->thread();
+
+        if ($thread === [] || ! $driver instanceof SupportsThreads) {
+            return;
+        }
+
+        $max = $this->setting('thread_max_replies', 25);
+        $total = count($thread);
+
+        if ($max > 0 && $total > $max) {
+            $errors->add('thread', "A thread takes at most {$max} replies; this one has {$total}.");
+        }
+
+        try {
+            $rules = $driver->commentRules($post);
+        } catch (Throwable $e) {
+            $this->reportQuietly($e);
+
+            return;
+        }
+
+        if ($rules === null) {
+            return;
+        }
+
+        foreach ($thread as $index => $reply) {
+            $position = $index + 1;
+
+            foreach ($rules->errors($reply) as $message) {
+                $errors->add("thread.{$index}", "Reply {$position} of {$total}: ".str_replace('The comment', 'The reply', $message));
+            }
+        }
+    }
+
+    /**
+     * Non-blocking notes on the thread: a platform without threads publishes
+     * the post alone, and one with threads posts them instead of the first
+     * comment.
+     *
+     * @return array<string, list<string>>
+     */
+    protected function threadWarnings(SocialPlatform $driver, PreparedPost $post): array
+    {
+        if ($post->thread() === []) {
+            return [];
+        }
+
+        $name = $post->platform->value;
+
+        if (! $driver instanceof SupportsThreads) {
+            return ['thread' => ["{$name} has no threads: the post is published without its replies."]];
+        }
+
+        $comment = $post->comment();
+
+        return $comment !== null && trim($comment) !== ''
+            ? ['comment' => ["On {$name} the thread is posted instead of the first comment."]]
+            : [];
     }
 
     /**
@@ -1681,6 +1802,30 @@ class PostBuilder
     {
         $comment = $post->comment();
 
+        if ($post->thread() !== [] && $result->success && ! $result->isProcessing()) {
+            try {
+                $took = $this->threadInline($driver, $post, $result);
+            } catch (Throwable $e) {
+                $this->reportQuietly($e);
+                $this->safeDispatch(new ThreadReplyFailed($post->platform, (string) $result->platformPostId, new PermanentException(
+                    'The thread could not be started: '.$e->getMessage(),
+                    $post->platform,
+                    FailureReason::Unknown,
+                    ['unexpected' => true, 'exception' => $e::class],
+                    $e,
+                ), 1, count($post->thread()), $post->metadata()));
+                $took = $driver instanceof SupportsThreads;
+            }
+
+            if ($took) {
+                if ($comment !== null && trim($comment) !== '') {
+                    $this->safeDispatch(new CommentSkipped($post->platform, $result->platformPostId, CommentSkipped::REASON_THREAD, $post->metadata()));
+                }
+
+                return;
+            }
+        }
+
         if ($comment === null || ! $result->success || $result->isProcessing()) {
             return;
         }
@@ -1792,6 +1937,146 @@ class PostBuilder
 
         // Through PendingDispatch, so the comment's unique lock drops a duplicate.
         dispatch($job);
+    }
+
+    /**
+     * The thread of a postNow() result, as commentInline() handles a first
+     * comment: queued as AddThreadReplyJob (one reply per job, each queueing
+     * the next), or run in-process with inlineComment(). Resumes at the first
+     * reply the store does not record. False when the platform has no threads
+     * (ThreadReplySkipped, unsupported): the first comment then goes out.
+     */
+    protected function threadInline(SocialPlatform $driver, PreparedPost $post, PostResult $result): bool
+    {
+        $thread = $post->thread();
+        $total = count($thread);
+        $platform = $post->platform;
+        $metadata = $post->metadata();
+        $run = $this->runs[$platform->value] ?? null;
+        $postId = $result->platformPostId !== null && trim($result->platformPostId) !== '' ? $result->platformPostId : null;
+        $skip = fn (string $reason, int $position = 1) => $this->safeDispatch(new ThreadReplySkipped($platform, $postId, $reason, $position, $total, $metadata));
+
+        if (! $driver instanceof SupportsThreads) {
+            $skip(CommentSkipped::REASON_UNSUPPORTED);
+
+            return false;
+        }
+
+        if (! $result->isPublished()) {
+            $skip(CommentSkipped::REASON_SCHEDULED);
+
+            return true;
+        }
+
+        if ($postId === null) {
+            $skip(CommentSkipped::REASON_NO_POST_ID);
+
+            return true;
+        }
+
+        $rules = $driver->commentRules($post, $result);
+
+        if ($rules === null) {
+            $skip(CommentSkipped::REASON_STORY);
+
+            return true;
+        }
+
+        $key = $run['key'] ?? null;
+        $resume = AddThreadReplyJob::resumePoint($run['store'] ?? null, $key, $result->withMetadata([]), $total);
+
+        if ($resume === null) {
+            // Any reply could already be live: none is sent.
+            $this->safeDispatch(new ThreadReplyFailed($platform, $postId, new PermanentException(
+                'The thread was not started: the idempotency store could not be read, so its replies could already be live. Dispatch the post again once the store is back.',
+                $platform,
+                FailureReason::ServerError,
+                ['store_unreadable' => true],
+            ), 1, $total, $metadata));
+
+            return true;
+        }
+
+        [$position, $parent] = $resume;
+
+        if ($position > $total) {
+            $skip(CommentSkipped::REASON_ALREADY_DONE, $total);
+
+            return true;
+        }
+
+        $parentId = trim((string) $parent->platformPostId);
+
+        if ($parentId === '') {
+            $skip(CommentSkipped::REASON_NO_POST_ID, $position);
+
+            return true;
+        }
+
+        $job = new AddThreadReplyJob(
+            $platform,
+            $parentId,
+            $thread[$position - 1],
+            $post->credentials,
+            $metadata,
+            $post->post,
+            $parent,
+            $key,
+            $run['correlation_id'] ?? null,
+            $position,
+            $postId,
+        );
+
+        $minDelay = $rules->minDelaySeconds;
+        $job->minDelay = $minDelay;
+
+        if ($minDelay > 0 && $this->queueIgnoresDelays()) {
+            if ($minDelay > $this->syncMaxWait()) {
+                $this->safeDispatch(new ThreadReplyFailed($platform, $postId, new PermanentException(
+                    "The 'sync' queue connection cannot delay the {$platform->value} thread by the {$minDelay}s the platform requires "
+                    ."(social.sync.max_wait is {$this->syncMaxWait()}s). Use an asynchronous queue connection, or raise social.sync.max_wait.",
+                    $platform,
+                    FailureReason::Misconfigured,
+                    ['min_delay_seconds' => $minDelay, 'sync_max_wait' => $this->syncMaxWait()],
+                ), $position, $total, $metadata));
+
+                return true;
+            }
+
+            $this->sleep($minDelay);
+            $job->handle($this->manager, $this->events);
+
+            return true;
+        }
+
+        if ($this->inlineComments() && $minDelay <= 0) {
+            // The job's own handle(), which runs the next replies in-process too.
+            $job->handle($this->manager, $this->events);
+
+            return true;
+        }
+
+        $connection = $this->config['connection'] ?? null;
+        $queue = $this->config['queue'] ?? null;
+
+        if (is_string($connection) && $connection !== '') {
+            $job->onConnection($connection);
+        }
+
+        if (is_string($queue) && $queue !== '') {
+            $job->onQueue($queue);
+        }
+
+        $delay = $rules->delay(AddThreadReplyJob::threadDelay());
+        $job->uniqueFor = max($job->uniqueFor, $delay + 3600);
+
+        if ($delay > 0) {
+            $job->delay($delay);
+        }
+
+        dispatch($job);
+
+        return true;
     }
 
     // --- Helpers ------------------------------------------------------------------

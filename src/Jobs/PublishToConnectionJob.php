@@ -32,6 +32,7 @@ use SocialPoster\Contracts\MediaTransformer;
 use SocialPoster\Contracts\SocialPlatform;
 use SocialPoster\Contracts\SupportsComments;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Events\CommentFailed;
@@ -42,6 +43,8 @@ use SocialPoster\Events\PostFailed;
 use SocialPoster\Events\PostProcessing;
 use SocialPoster\Events\PostPublished;
 use SocialPoster\Events\PostRetrying;
+use SocialPoster\Events\ThreadReplyFailed;
+use SocialPoster\Events\ThreadReplySkipped;
 use SocialPoster\Exceptions\PermanentException;
 use SocialPoster\Exceptions\SocialPosterException;
 use SocialPoster\Exceptions\TemporaryException;
@@ -1055,10 +1058,16 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
      * the comment is reported failed (Misconfigured) instead of being sent
      * early to fail.
      */
-    protected function waitForSyncComment(int $minimum, string $postId): bool
+    protected function waitForSyncComment(int $minimum, string $postId, ?\Closure $tooLong = null): bool
     {
         $configured = static::config()('social.sync.max_wait', 120);
         $max = is_numeric($configured) ? max(0, (int) $configured) : 120;
+
+        if ($minimum > $max && $tooLong !== null) {
+            $tooLong($max);
+
+            return false;
+        }
 
         if ($minimum > $max) {
             $this->safeDispatch(new CommentFailed($this->platform, $postId, new PermanentException(
@@ -1809,6 +1818,26 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
     {
         $comment = $this->post->comment;
 
+        if ($this->post->thread !== []) {
+            if ($driver instanceof SupportsThreads) {
+                try {
+                    $this->dispatchThread($driver, $result);
+                } catch (Throwable $e) {
+                    $this->reportQuietly($e);
+                    $this->threadNotQueued($result, $e);
+                }
+
+                // The thread's replies are posted instead of the first comment.
+                if ($comment !== null && trim($comment) !== '') {
+                    $this->safeDispatch(new CommentSkipped($this->platform, $result->platformPostId, CommentSkipped::REASON_THREAD, $this->post->metadata));
+                }
+
+                return;
+            }
+
+            $this->safeDispatch(new ThreadReplySkipped($this->platform, $result->platformPostId, CommentSkipped::REASON_UNSUPPORTED, 1, count($this->post->thread), $this->post->metadata));
+        }
+
         if ($comment === null) {
             return;
         }
@@ -1917,6 +1946,151 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
         // Through PendingDispatch, so the comment's unique lock drops a
         // duplicate queued by a replay of this publish.
         dispatch($job);
+    }
+
+    /**
+     * Queue the thread (->withThread()) under a live post, or say why not
+     * (ThreadReplySkipped), as dispatchComment() does for a first comment.
+     * A publish replayed under the same key resumes at the first reply the
+     * store does not record (AddThreadReplyJob::resumePoint()): a reply is
+     * never posted twice, and the thread never starts over.
+     */
+    protected function dispatchThread(SupportsThreads $driver, PostResult $result): void
+    {
+        $thread = $this->post->thread;
+        $total = count($thread);
+        $postId = $result->platformPostId !== null && trim($result->platformPostId) !== '' ? $result->platformPostId : null;
+        $skip = fn (string $reason, int $position = 1) => $this->safeDispatch(new ThreadReplySkipped($this->platform, $postId, $reason, $position, $total, $this->post->metadata));
+
+        $skipped = $this->run['skip_comment'] ?? null;
+
+        if (is_string($skipped)) {
+            $skip($skipped);
+
+            return;
+        }
+
+        if (! $result->isPublished() && ! $result->isProcessing()) {
+            $skip(CommentSkipped::REASON_SCHEDULED);
+
+            return;
+        }
+
+        if ($postId === null) {
+            $skip(CommentSkipped::REASON_NO_POST_ID);
+
+            return;
+        }
+
+        $credentials = $this->run['credentials'] ?? null;
+        $context = new PreparedPost($this->platform, $this->post, $credentials instanceof Credentials ? $credentials : $this->credentials);
+        $rules = $driver->commentRules($context, $result);
+
+        if ($rules === null) {
+            $skip(CommentSkipped::REASON_STORY);
+
+            return;
+        }
+
+        $key = $this->key();
+        $resume = AddThreadReplyJob::resumePoint($this->store(), $key, $result->withMetadata([]), $total);
+
+        if ($resume === null) {
+            $this->threadUnresumable($postId, $total);
+
+            return;
+        }
+
+        [$position, $parent] = $resume;
+
+        if ($position > $total) {
+            $skip(CommentSkipped::REASON_ALREADY_DONE, $total);
+
+            return;
+        }
+
+        $parentId = trim((string) $parent->platformPostId);
+
+        if ($parentId === '') {
+            $skip(CommentSkipped::REASON_NO_POST_ID, $position);
+
+            return;
+        }
+
+        $minimum = $rules->minDelaySeconds;
+        $delay = $rules->delay(AddThreadReplyJob::threadDelay());
+
+        if ($result->isProcessing()) {
+            $delay = max($delay, (int) static::config()('social.comment_processing_delay', 300));
+        }
+
+        $job = new AddThreadReplyJob(
+            $this->platform,
+            $parentId,
+            $thread[$position - 1],
+            $this->credentials,
+            $this->post->metadata,
+            $this->post,
+            $parent,
+            $key,
+            $this->correlationId,
+            $position,
+            $postId,
+        );
+
+        $job->minDelay = $minimum;
+        $this->propagateQueue($job);
+        $job->uniqueFor = max($job->uniqueFor, $delay + 3600);
+
+        if ($this->connectionIsSync($job->connection)) {
+            $tooLong = fn (int $max) => $this->safeDispatch(new ThreadReplyFailed($this->platform, $postId, new PermanentException(
+                "The 'sync' queue connection cannot delay the {$this->platform->value} thread by the {$minimum}s the platform requires "
+                ."(social.sync.max_wait is {$max}s). Use an asynchronous queue connection, or raise social.sync.max_wait.",
+                $this->platform,
+                FailureReason::Misconfigured,
+                ['min_delay_seconds' => $minimum, 'sync_max_wait' => $max],
+            ), $position, $total, $this->post->metadata));
+
+            if ($minimum > 0 && ! $this->waitForSyncComment($minimum, $postId, $tooLong)) {
+                return;
+            }
+        } elseif ($delay > 0) {
+            $job->delay($delay);
+        }
+
+        // Through PendingDispatch: a publish sent again while this thread is
+        // queued adds no second chain (the reply's unique lock).
+        dispatch($job);
+    }
+
+    /** The store could not be read: any reply could already be live, so none is sent. */
+    protected function threadUnresumable(string $postId, int $total): void
+    {
+        $this->safeDispatch(new ThreadReplyFailed($this->platform, $postId, new PermanentException(
+            'The thread was not started: the idempotency store could not be read, so its replies could already be live. Dispatch the post again once the store is back.',
+            $this->platform,
+            FailureReason::ServerError,
+            ['store_unreadable' => true],
+        ), 1, $total, $this->post->metadata));
+    }
+
+    /** The thread could not be queued: the post stays a success, the app hears the thread will not come. */
+    protected function threadNotQueued(PostResult $result, Throwable $e): void
+    {
+        $this->safeDispatch(new ThreadReplyFailed(
+            $this->platform,
+            (string) $result->platformPostId,
+            new PermanentException(
+                'The thread could not be queued: '.$this->redact($e->getMessage()),
+                $this->platform,
+                FailureReason::Unknown,
+                ['unexpected' => true, 'exception' => $e::class],
+                $e,
+            ),
+            1,
+            count($this->post->thread),
+            $this->post->metadata,
+        ));
     }
 
     // --- Queue plumbing ---------------------------------------------------------

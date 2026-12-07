@@ -763,6 +763,9 @@ an event queued by an older release unserialises with the new properties at thei
 | `CommentPublished` | The first comment was added (or found already there) | `platform`, `postId`, `commentId`, `metadata`, `url`, `payload` |
 | `CommentFailed` | The first comment could not be added after its retries | `platform`, `postId`, `exception`, `metadata`, `attempt`; `errorSummary()` |
 | `CommentSkipped` | A first comment was requested but deliberately not attempted, or given up because the post was deleted (`post_deleted`) | `platform`, `postId`, `reason`, `metadata` |
+| `ThreadReplyPublished` | One reply of a thread was added | `platform`, `postId` (the post), `replyId`, `position`, `total`, `parentId`, `metadata`, `url`, `payload`; `isLast()` |
+| `ThreadReplyFailed` | A reply of a thread could not be added after its retries; the thread stops there | `platform`, `postId`, `exception`, `position`, `total`, `metadata`, `attempt`; `errorSummary()` |
+| `ThreadReplySkipped` | A thread stopped without an error at `position` (that reply and the next ones are not sent) | `platform`, `postId`, `reason` (a `CommentSkipped::REASON_*`), `position`, `total`, `metadata` |
 
 **Counting attempts.** A publish runs as several steps (upload, processing waits, the create), and
 `attempt` is the attempt of the current step: it starts at 1 again on every step. For the publish as a
@@ -832,6 +835,33 @@ step once the post is live, so a comment never delays or fails the post.
   `OutcomeUnknown` with `possiblyPublished` instead of commenting twice. A LinkedIn comment whose
   connection dropped after sending fails the same way at once.
 
+## Threads (chained replies)
+
+`->withThread(['1/3 ...', '2/3 ...', '3/3 ...'])` chains replies under the post on X, Bluesky and
+Threads: the first answers the post, each next one the reply before it. Numbering such as "1/3" is
+yours to write. Elsewhere the thread is skipped (`ThreadReplySkipped`, `unsupported`) and the post goes
+out alone, with its first comment if it has one. Where the thread is posted, it replaces the first
+comment (`CommentSkipped`, reason `thread`). `validate()` warns about both.
+
+- Each reply is validated like a first comment on that platform (`thread.0`, `thread.1`... in
+  `validate()`), and `social.thread_max_replies` (25) caps their number. Replies are text only.
+- Each reply is its own job (`AddThreadReplyJob`), queued when the one before it is live, after
+  `social.thread_delay` (0 s) or the platform's minimum. With `postNow()->inlineComment()` the whole
+  thread runs in-process, in the request, without delays or retries; on the `sync` queue connection,
+  without delays.
+- **A reply that fails is retried alone**, with the first comment's retries, recovery and duplicate
+  protection, and is recorded alone under `{key}:reply:{position}`. When it gives up,
+  `ThreadReplyFailed` reports it and the thread stops: the replies before it stay, the ones after it
+  are not sent. Dispatching the same post again with the same `->idempotencyKey()` replays the post
+  and **resumes the thread at the first reply not recorded**, never at the first one.
+- A reply is never sent blind: when the idempotency store cannot be read, the thread is not started
+  or resumed (`ThreadReplyFailed`, context `store_unreadable`), and a reply job retries later.
+- A reply whose answer was lost is looked up before it is sent again: on X among the account's posts
+  of the last six hours (one read, made for thread replies even without `api.x.verify_reads`), on
+  Threads among its replies (needs `threads_read_replies`), on Bluesky by its record key. When it is
+  live but its id cannot be found, the thread stops with `ThreadReplySkipped` (`no_post_id`) at the
+  next reply, and a new dispatch stops there too: add the rest by hand.
+
 ## Platform options and the `extra` passthrough
 
 Typed options cover what is structural, required by the API, or checked by validation. Each class
@@ -882,12 +912,14 @@ $fake = SocialPoster::fake()
 
 $fake->assertQueued('instagram', fn (PreparedPost $post) => $post->caption() === 'Hello');
 $fake->assertCommented('instagram', 'First!');
+$fake->assertThreaded('x', ['1/2 ...', '2/2 ...']);
 $fake->assertNotPosted('x');
 $fake->assertPostedTimes('instagram', 1);
 ```
 
 Assertions: `assertPosted`, `assertPostedTimes`, `assertNotPosted`, `assertNothingPosted`,
-`assertQueued`, `assertPostedNow`, `assertValidated`, `assertCommented`, `assertReconciled`.
+`assertQueued`, `assertPostedNow`, `assertValidated`, `assertCommented`, `assertThreaded`,
+`assertReconciled`.
 Queries: `posted()`, `queued()`, `postedNow()`, `validated()`, `recorded()`. Unscripted platforms
 succeed with a generated id (`fake-<platform>-<n>`). Callbacks receive
 `(PreparedPost $post, string $terminal)`. Events are only dispatched after `dispatchEvents()`.

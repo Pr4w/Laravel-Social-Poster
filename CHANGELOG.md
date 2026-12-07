@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.2.0] - 2026-12-07
+
+### Added
+
+- Threads of chained replies: `->withThread(['1/3 ...', '2/3 ...', '3/3 ...'])` posts the replies under
+  the post on X, Bluesky and Threads (drivers implementing the new `SupportsThreads`), each answering
+  the one before it. Each reply is its own job (`AddThreadReplyJob`), validated, retried, recovered
+  and recorded alone (`{key}:reply:{position}`): a reply that fails is retried alone and, when it gives
+  up, stops the thread there without touching the replies before it, and a publish dispatched again
+  with the same idempotency key resumes at the first reply not recorded. Events `ThreadReplyPublished`,
+  `ThreadReplyFailed` and `ThreadReplySkipped`. On those platforms the thread replaces the first
+  comment (`CommentSkipped::REASON_THREAD`); elsewhere it is skipped (`unsupported`). `validate()`
+  checks every reply (`thread.{index}`) and their number (`social.thread_max_replies`, 25) and warns
+  about both cases; `social.thread_delay` (0 s) spaces the replies. `SocialPosterFake::assertThreaded()`.
+- X: in a recovery, a thread reply (or any reply with `api.x.verify_reads`) is looked up among the
+  account's posts of the last six hours before it is sent again, so the thread keeps its id. Threads:
+  a reply verified live without its id is looked up among the account's replies.
+
+### Changed
+
+- A Bluesky first comment's payload carries `reply_root` (the thread root), so a reply to it keeps the
+  post as root.
+
 ## [1.1.10] - 2026-12-05
 
 ### Added
@@ -471,6 +494,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.2.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.10...v1.2.0
 [1.1.10]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.9...v1.1.10
 [1.1.9]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.8...v1.1.9
 [1.1.8]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.7...v1.1.8

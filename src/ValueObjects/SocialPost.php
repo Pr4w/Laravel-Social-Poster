@@ -21,6 +21,9 @@ use SocialPoster\Enums\Platform;
  * The per-platform map is a private, non-promoted property with an
  * __unserialize() default, so SocialPost objects serialised by v1.0 (inside
  * queued jobs) still unserialize: they simply have no map.
+ *
+ * $thread: the replies chained under the post on the platforms that have
+ * threads (X, Bluesky, Threads), in order. Empty when there is none.
  */
 final class SocialPost
 {
@@ -31,8 +34,9 @@ final class SocialPost
      * @param  Media[]  $media
      * @param  array<string, mixed>  $metadata
      * @param  array<array-key, PlatformOptions>  $platformOptions  One options object per platform; keyed by each object's platform().
+     * @param  list<string>  $thread  The replies chained under the post, in order.
      *
-     * @throws InvalidArgumentException When $platformOptions holds a non-options value or two objects for one platform.
+     * @throws InvalidArgumentException When $platformOptions holds a non-options value or two objects for one platform, or $thread a non-string.
      */
     public function __construct(
         public readonly array $media = [],
@@ -42,7 +46,18 @@ final class SocialPost
         public readonly array $metadata = [],
         public readonly ?string $comment = null,
         array $platformOptions = [],
+        public readonly array $thread = [],
     ) {
+        foreach ($thread as $reply) {
+            if (! is_string($reply)) {
+                throw new InvalidArgumentException('SocialPost thread replies must be strings, got '.get_debug_type($reply).'.');
+            }
+        }
+
+        if (! array_is_list($thread)) {
+            throw new InvalidArgumentException('SocialPost thread replies must be a list, in order.');
+        }
+
         foreach ($platformOptions as $option) {
             if (! $option instanceof PlatformOptions) {
                 throw new InvalidArgumentException('SocialPost platform options must implement '.PlatformOptions::class.', got '.get_debug_type($option).'.');
@@ -105,6 +120,7 @@ final class SocialPost
             'metadata' => $this->metadata,
             'comment' => $this->comment,
             'platformOptions' => $this->platformOptions,
+            'thread' => $this->thread,
         ];
     }
 
@@ -126,6 +142,7 @@ final class SocialPost
         $this->options = $options instanceof PlatformOptions ? $options : null;
         $this->metadata = is_array($data['metadata'] ?? null) ? $data['metadata'] : [];
         $this->comment = is_string($data['comment'] ?? null) ? $data['comment'] : null;
+        $this->thread = is_array($data['thread'] ?? null) ? array_values(array_filter($data['thread'], 'is_string')) : [];
         $this->platformOptions = [];
 
         foreach ($map as $option) {

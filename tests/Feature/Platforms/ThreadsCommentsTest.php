@@ -19,6 +19,8 @@ use SocialPoster\ValueObjects\CommentResult;
 use SocialPoster\ValueObjects\Credentials;
 use SocialPoster\ValueObjects\Pending;
 use SocialPoster\ValueObjects\PostResult;
+use SocialPoster\ValueObjects\PreparedPost;
+use SocialPoster\ValueObjects\SocialPost;
 
 require_once __DIR__.'/../../Fixtures/threads/ThreadsKit.php';
 
@@ -197,6 +199,7 @@ it('recovers a reply whose publish answer was lost', function () {
         'POST 1784/threads' => [['id' => 'R1']],
         'GET R1' => [['status' => 'FINISHED'], ['status' => 'PUBLISHED']],
         'POST 1784/threads_publish' => [K::timeout()],
+        'GET 1784/replies' => [['data' => []]],
     ]);
 
     $result = K::driver()->addFirstComment(K::post(), parentPost(), 'Hi');
@@ -204,6 +207,44 @@ it('recovers a reply whose publish answer was lost', function () {
     expect($result->id)->toBeNull()
         ->and($result->payload)->toBe(['container_id' => 'R1', 'recovered' => true])
         ->and(K::sent('POST 1784/threads_publish'))->toHaveCount(1);
+});
+
+it('finds the id of a reply verified live without one, so a thread can answer it', function () {
+    K::fake([
+        'POST 1784/threads' => [['id' => 'R1']],
+        'GET R1' => [['status' => 'FINISHED'], ['status' => 'PUBLISHED']],
+        'POST 1784/threads_publish' => [K::timeout()],
+        'GET 1784/replies' => [['data' => [['id' => 'R7', 'text' => 'Hi', 'replied_to' => ['id' => '17890001'], 'permalink' => 'https://www.threads.net/@acme/post/R7']]]],
+    ]);
+
+    $result = K::driver()->addFirstComment(K::post(), parentPost(), 'Hi');
+
+    expect($result->id)->toBe('R7')
+        ->and($result->url)->toBe('https://www.threads.net/@acme/post/R7')
+        ->and($result->payload)->toMatchArray(['container_id' => 'R1', 'recovered' => true])
+        ->and(K::sent('POST 1784/threads_publish'))->toHaveCount(1);
+});
+
+it('keeps a reply verified live without its id when the replies cannot be read', function () {
+    K::fake([
+        'POST 1784/threads' => [['id' => 'R1']],
+        'GET R1' => [['status' => 'FINISHED'], ['status' => 'PUBLISHED']],
+        'POST 1784/threads_publish' => [K::timeout()],
+    ]);
+
+    $result = K::driver()->addFirstComment(K::post(credentials: ['account_id' => '1784', 'access_token' => K::TOKEN, 'scopes' => ['threads_basic', 'threads_manage_replies']]), parentPost(), 'Hi');
+
+    expect($result->id)->toBeNull()->and(K::routes())->not->toContain('GET 1784/replies');
+});
+
+it('checks the link limit of every reply of a thread', function () {
+    $links = implode(' ', array_map(fn ($n) => "https://example{$n}.test", range(1, 6)));
+    $post = new PreparedPost(Platform::Threads, new SocialPost(caption: 'Hello', thread: ['fine', $links]), new Credentials(['account_id' => '1784', 'access_token' => K::TOKEN]));
+
+    $errors = K::driver()->validate($post);
+
+    expect($errors->has('thread.0'))->toBeFalse()
+        ->and($errors->get('thread.1'))->toBe(['Reply 2 of 2: Threads allows at most 5 links in a reply; this one has 6.']);
 });
 
 it('retries a lost reply publish when the container is still FINISHED after every read', function () {

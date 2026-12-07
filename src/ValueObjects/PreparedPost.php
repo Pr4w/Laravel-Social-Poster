@@ -54,6 +54,16 @@ final class PreparedPost
         return $this->post->comment;
     }
 
+    /**
+     * The replies chained under the post (->withThread()), in order.
+     *
+     * @return list<string>
+     */
+    public function thread(): array
+    {
+        return $this->post->thread;
+    }
+
     /** @return array{media: Media[], caption: ?string, title: ?string, metadata: array<string, mixed>} */
     public function toArray(): array
     {

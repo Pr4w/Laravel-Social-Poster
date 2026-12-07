@@ -287,6 +287,35 @@ class SocialPosterFake extends Poster
         );
     }
 
+    /**
+     * A post to $platform was published with a thread (->withThread()): any
+     * thread, exactly these replies in order, or one the callback accepts (it
+     * receives the replies and the PreparedPost).
+     *
+     * @param  list<string>|callable|null  $replies
+     */
+    public function assertThreaded(Platform|string $platform, array|callable|null $replies = null): void
+    {
+        $matches = $this->posted($platform, static function (PreparedPost $post) use ($replies): bool {
+            $thread = $post->thread();
+
+            if ($thread === []) {
+                return false;
+            }
+
+            if ($replies === null) {
+                return true;
+            }
+
+            return is_array($replies) ? $thread === $replies : (bool) $replies($thread, $post);
+        });
+
+        PHPUnit::assertNotEmpty(
+            $matches,
+            "No [{$this->platform($platform)->value}] post was published with the expected thread.",
+        );
+    }
+
     /** reconcile() was called (for this key). */
     public function assertReconciled(?string $key = null): void
     {

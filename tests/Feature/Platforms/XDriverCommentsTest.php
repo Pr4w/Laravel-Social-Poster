@@ -17,7 +17,10 @@ use SocialPoster\Tests\Fixtures\x\XFixtures;
 use SocialPoster\Tests\Fixtures\x\XTestDriver;
 use SocialPoster\ValueObjects\CommentResult;
 use SocialPoster\ValueObjects\Credentials;
+use SocialPoster\ValueObjects\Pending;
 use SocialPoster\ValueObjects\PostResult;
+use SocialPoster\ValueObjects\PreparedPost;
+use SocialPoster\ValueObjects\SocialPost;
 
 function xParent(?string $id = '1880028106020515840', ?string $state = PostResult::STATE_PUBLISHED): PostResult
 {
@@ -115,3 +118,43 @@ it('refuses to reply without a parent id, a token, or with an expired token', fu
     'no token' => [fn () => xParent(), ['user_id' => '1'], FailureReason::Misconfigured],
     'expired token' => [fn () => xParent(), ['access_token' => 't', 'expires_at' => time() - 1], FailureReason::InvalidToken],
 ]);
+
+// --- A reply of a thread, in a recovery ------------------------------------------
+
+it('looks a thread reply up in a recovery instead of posting it again', function () {
+    Http::fake([
+        'api.x.com/2/users/u-1/tweets*' => Http::response(['data' => [
+            ['id' => '1999', 'text' => '2/3 Two', 'referenced_tweets' => [['type' => 'replied_to', 'id' => '1880028106020515777']]],
+            ['id' => '2000', 'text' => '2/3 Two', 'referenced_tweets' => [['type' => 'replied_to', 'id' => '1880028106020515840']]],
+        ]]),
+        'api.x.com/2/tweets' => Http::response(XFixtures::json('reply_created'), 201),
+    ]);
+    $context = new PreparedPost(Platform::X, new SocialPost(caption: 'Hello', thread: ['1/3 One', '2/3 Two', '3/3 Three']), XFixtures::credentials(['user_id' => 'u-1']));
+    $parent = PostResult::success(Platform::X, '1880028106020515840', null, [Pending::RECOVERING => true], PostResult::STATE_PUBLISHED);
+
+    $result = (new XTestDriver)->addFirstComment($context, $parent, '2/3 Two');
+
+    expect($result->id)->toBe('2000')
+        ->and($result->payload)->toMatchArray(['in_reply_to_tweet_id' => '1880028106020515840', 'recovered' => true])
+        ->and(XFixtures::sent('/2/tweets'))->toBe([]);
+});
+
+it('posts the reply again when the lookup finds nothing, and never looks outside a recovery or a thread', function () {
+    Http::fake([
+        'api.x.com/2/users/u-1/tweets*' => Http::response(['data' => []]),
+        'api.x.com/2/tweets' => Http::response(XFixtures::json('reply_created'), 201),
+    ]);
+    $thread = new PreparedPost(Platform::X, new SocialPost(caption: 'Hello', thread: ['1/2', '2/2']), XFixtures::credentials(['user_id' => 'u-1']));
+    $recovering = PostResult::success(Platform::X, '1880028106020515840', null, [Pending::RECOVERING => true], PostResult::STATE_PUBLISHED);
+
+    expect((new XTestDriver)->addFirstComment($thread, $recovering, '1/2')->id)->toBe('1880028106020515899')
+        ->and(XFixtures::sent('/users/u-1/tweets'))->toHaveCount(1);
+
+    // A first comment in a recovery, without verify_reads: no billed read.
+    (new XTestDriver)->addFirstComment(XFixtures::post(credentials: ['user_id' => 'u-1']), $recovering, 'Hi');
+    // A thread reply outside a recovery: no read either.
+    (new XTestDriver)->addFirstComment($thread, xParent(), '1/2');
+
+    expect(XFixtures::sent('/users/u-1/tweets'))->toHaveCount(1)
+        ->and(XFixtures::sent('/2/tweets'))->toHaveCount(3);
+});

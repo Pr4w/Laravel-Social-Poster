@@ -158,7 +158,7 @@ it('builds the new lifecycle events', function () {
 
 it('lists exactly the contract comment-skip reasons', function () {
     expect(CommentSkipped::reasons())->toBe([
-        'unsupported', 'story', 'missing_scope', 'empty', 'no_post_id', 'scheduled', 'already_done', 'account_mismatch', 'post_deleted',
+        'unsupported', 'story', 'missing_scope', 'empty', 'no_post_id', 'scheduled', 'already_done', 'account_mismatch', 'post_deleted', 'thread',
     ]);
 });
 

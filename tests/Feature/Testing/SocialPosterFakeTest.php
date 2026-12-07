@@ -127,6 +127,20 @@ it('asserts first comments', function () {
         ->and(fn () => $fake->assertCommented('instagram', 'Other'))->toThrow(AssertionFailedError::class);
 });
 
+it('asserts threads', function () {
+    $fake = SocialPoster::fake();
+
+    SocialPoster::on('x')->caption('Hi')->withThread(['1/2 One', '2/2 Two'])->post();
+    SocialPoster::on('bluesky')->caption('Hi')->post();
+
+    $fake->assertThreaded('x');
+    $fake->assertThreaded('x', ['1/2 One', '2/2 Two']);
+    $fake->assertThreaded('x', fn (array $replies) => count($replies) === 2);
+
+    expect(fn () => $fake->assertThreaded('bluesky'))->toThrow(AssertionFailedError::class)
+        ->and(fn () => $fake->assertThreaded('x', ['2/2 Two', '1/2 One']))->toThrow(AssertionFailedError::class);
+});
+
 it('dispatches the package events when asked to', function () {
     Event::fake();
     SocialPoster::fake()->dispatchEvents()->fail('linkedin', FailureReason::InvalidToken)->pending('tiktok');

@@ -18,6 +18,7 @@ use SocialPoster\Capabilities\MediaRules;
 use SocialPoster\Capabilities\VideoRules;
 use SocialPoster\Concerns\TalksToMetaGraph;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\Ingestion;
@@ -79,7 +80,7 @@ use Throwable;
  * (a carousel counts as one post). publishingQuota() reads the usage; set
  * social.api.threads.check_quota to refuse a post up front once the quota is used.
  */
-class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment
+class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreads
 {
     use TalksToMetaGraph;
 
@@ -220,6 +221,15 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment
 
         if ($comment !== '' && ($commentLinks = $this->countLinks($comment, null)) > $maxLinks) {
             $errors->add('comment', "Threads allows at most {$maxLinks} links in a reply; this one has {$commentLinks}.");
+        }
+
+        // So does every reply of a thread (->withThread()).
+        $thread = $post->thread();
+
+        foreach ($thread as $index => $reply) {
+            if (trim($reply) !== '' && ($replyLinks = $this->countLinks(trim($reply), null)) > $maxLinks) {
+                $errors->add("thread.{$index}", 'Reply '.($index + 1).' of '.count($thread).": Threads allows at most {$maxLinks} links in a reply; this one has {$replyLinks}.");
+            }
         }
     }
 
@@ -1244,14 +1254,14 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment
                 throw $error;
             }
 
-            return $this->verifyReplyPublish($context, $container, $error);
+            return $this->withReplyId($context, $parentId, $text, $this->verifyReplyPublish($context, $container, $error));
         }
 
         if (! $this->ok($published)) {
             $error = $this->forReply($this->mapError($published));
 
             if ($error instanceof TemporaryException && $this->mayHavePublished($error)) {
-                return $this->verifyReplyPublish($context, $container, $error);
+                return $this->withReplyId($context, $parentId, $text, $this->verifyReplyPublish($context, $container, $error));
             }
 
             throw $error;
@@ -1425,6 +1435,26 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment
      *
      * @throws TemporaryException|PermanentException
      */
+    /**
+     * A reply verified live without its id (its container read PUBLISHED):
+     * look it up among the account's replies (findOwnReply()), so a thread
+     * can answer it. Kept without an id when the replies cannot be read.
+     */
+    protected function withReplyId(PreparedPost $context, string $parentId, string $text, CommentResult $result): CommentResult
+    {
+        if ($result->id !== null) {
+            return $result;
+        }
+
+        try {
+            $found = $this->findOwnReply($context, $parentId, $text);
+        } catch (Throwable) {
+            return $result;
+        }
+
+        return $found === null ? $result : new CommentResult($found->id, $found->url, $found->payload + $result->payload);
+    }
+
     protected function verifyReplyPublish(PreparedPost $post, string $container, TemporaryException $error): CommentResult
     {
         $polls = max(1, (int) $this->apiConfig('reply_status_polls', 5));

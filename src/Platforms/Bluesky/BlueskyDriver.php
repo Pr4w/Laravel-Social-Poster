@@ -15,6 +15,7 @@ use SocialPoster\Capabilities\MediaRules;
 use SocialPoster\Capabilities\VideoRules;
 use SocialPoster\Contracts\AuthorizesRequests;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\MediaType;
@@ -73,7 +74,7 @@ use Throwable;
  *
  * @see https://docs.bsky.app/docs/advanced-guides/posts
  */
-class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment
+class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreads
 {
     public const POST_COLLECTION = 'app.bsky.feed.post';
 
@@ -1416,6 +1417,10 @@ class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment
      * cid is missing. The reply's record key is derived from the parent and the
      * text, so a retried comment job targets the same record: a lost response
      * is looked up, and a repeat create cannot post twice.
+     *
+     * The result's payload carries reply_root, the thread root, so the next
+     * reply of a thread (->withThread()), whose parent is this reply, keeps
+     * the post as its root.
      */
     public function addFirstComment(PreparedPost $context, PostResult $parent, string $text): CommentResult
     {
@@ -1453,8 +1458,9 @@ class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment
 
         $parentKey = $this->parseAtUri($parentRef['uri'])['rkey'] ?? '';
         $rkey = Tid::derive($parentKey, 'first-comment|'.$parentRef['uri'].'|'.$text) ?? Tid::next();
+        $result = $this->createComment($context, $did, $rkey, $record);
 
-        return $this->createComment($context, $did, $rkey, $record);
+        return new CommentResult($result->id, $result->url, $result->payload + ['reply_root' => $rootRef]);
     }
 
     /**

@@ -51,6 +51,12 @@ class CommentSkipped
     public const REASON_POST_DELETED = 'post_deleted';
 
     /**
+     * The post has a thread (->withThread()) on a platform that supports
+     * threads: the thread's replies are posted instead of the first comment.
+     */
+    public const REASON_THREAD = 'thread';
+
+    /**
      * @param  ?string  $postId  The parent post id, or null when there is none (REASON_NO_POST_ID).
      * @param  string  $reason  One of the REASON_* constants.
      * @param  array<string, mixed>  $metadata  Caller correlation data from ->withMetadata().
@@ -75,6 +81,7 @@ class CommentSkipped
             self::REASON_ALREADY_DONE,
             self::REASON_ACCOUNT_MISMATCH,
             self::REASON_POST_DELETED,
+            self::REASON_THREAD,
         ];
     }
 }

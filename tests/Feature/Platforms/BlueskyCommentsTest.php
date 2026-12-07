@@ -84,7 +84,22 @@ it('replies to the post with strong refs from its payload, facets and a derived 
         ->and($result)->toBeInstanceOf(CommentResult::class)
         ->and($result->id)->toBe('at://'.BSKY_DID.'/app.bsky.feed.post/'.$rkey)
         ->and($result->url)->toBe('https://bsky.app/profile/'.BSKY_DID.'/post/'.$rkey)
-        ->and($result->payload)->toBe(['uri' => $result->id, 'cid' => BSKY_CID, 'did' => BSKY_DID, 'rkey' => $rkey]);
+        ->and($result->payload)->toBe(['uri' => $result->id, 'cid' => BSKY_CID, 'did' => BSKY_DID, 'rkey' => $rkey, 'reply_root' => $ref]);
+});
+
+it('keeps the post as the root when it replies to a reply of a thread', function () {
+    Http::fake(['*/xrpc/com.atproto.repo.createRecord' => bskyCreateRecord()]);
+    $postRef = ['uri' => BSKY_PARENT_URI, 'cid' => BSKY_CID];
+
+    $first = bskyDriver()->addFirstComment(bskyPost('x'), bskyParent(), '1/2 First reply');
+    $asParent = PostResult::success(Platform::Bluesky, $first->id, $first->url, $first->payload, PostResult::STATE_PUBLISHED, 'reply');
+    $second = bskyDriver()->addFirstComment(bskyPost('x'), $asParent, '2/2 Second reply');
+
+    $record = bskySent('createRecord')[1]->data()['record'];
+
+    expect($record['reply'])->toBe(['root' => $postRef, 'parent' => ['uri' => $first->id, 'cid' => BSKY_CID]])
+        ->and($second->payload['reply_root'])->toBe($postRef)
+        ->and(bskySent('getRecord'))->toBe([]);
 });
 
 it('derives the same record key on every retry of the same comment', function () {

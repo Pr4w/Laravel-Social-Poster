@@ -16,6 +16,7 @@ use SocialPoster\Capabilities\VideoRules;
 use SocialPoster\Concerns\UploadsInChunks;
 use SocialPoster\Contracts\IdempotencyStore;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\Ingestion;
@@ -78,7 +79,7 @@ use SocialPoster\ValueObjects\PublishOutcome;
  * OAuth 1.0a and app-only tokens are not supported. On pay-per-use X API plans
  * every post and reply is billed; a 402 maps to FailureReason::QuotaExceeded.
  */
-class XDriver extends AbstractPlatform implements SupportsFirstComment
+class XDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreads
 {
     use UploadsInChunks;
 
@@ -1109,7 +1110,16 @@ class XDriver extends AbstractPlatform implements SupportsFirstComment
         );
     }
 
-    /** POST /2/tweets {text, reply: {in_reply_to_tweet_id}}, mapped like a post. */
+    /**
+     * POST /2/tweets {text, reply: {in_reply_to_tweet_id}}, mapped like a post.
+     *
+     * In a recovery (an earlier attempt may have posted the reply), the reply
+     * is looked up first when api.x.verify_reads is on, or always for a thread
+     * (->withThread()), whose next reply needs this one's id: findOwnReply().
+     * Otherwise, or when the lookup finds nothing or cannot run, the reply is
+     * sent again and a 403 duplicate is read as the earlier attempt's reply
+     * (by the comment job, without its id).
+     */
     public function addFirstComment(PreparedPost $context, PostResult $parent, string $text): CommentResult
     {
         $this->assertCredentials($context);
@@ -1124,6 +1134,14 @@ class XDriver extends AbstractPlatform implements SupportsFirstComment
                 FailureReason::NotFound,
                 ['missing_field' => 'platform_post_id'],
             );
+        }
+
+        if (Pending::isRecovering($parent->payload) && ((bool) $this->apiConfig('verify_reads', false) || $context->thread() !== [])) {
+            $found = $this->findOwnReply($context, $parentId, trim($text));
+
+            if ($found !== null) {
+                return $found;
+            }
         }
 
         $response = $this->sendTweet($context, [
@@ -1142,6 +1160,56 @@ class XDriver extends AbstractPlatform implements SupportsFirstComment
             'in_reply_to_tweet_id' => $parentId,
             'data' => is_array($data) ? $data : [],
         ]);
+    }
+
+    /**
+     * The account's reply to $parentId with $text among its posts of the last
+     * six hours (GET /2/users/{id}/tweets, matched on the replied_to reference
+     * and the text, as findPublishedTweet() matches a post), or null when
+     * there is none or the lookup cannot run: the reply is then sent again.
+     */
+    protected function findOwnReply(PreparedPost $context, string $parentId, string $text): ?CommentResult
+    {
+        try {
+            $userId = $this->userId($context);
+            $response = $this->client($context)->get($this->baseUrl().'/users/'.rawurlencode($userId).'/tweets', [
+                'start_time' => gmdate('Y-m-d\TH:i:s\Z', time() - 6 * 3600),
+                'max_results' => 50,
+                'exclude' => 'retweets',
+                'tweet.fields' => 'created_at,text,referenced_tweets,note_tweet',
+            ]);
+        } catch (ConnectionException|TemporaryException|PermanentException) {
+            return null;
+        }
+
+        if (! $this->ok($response)) {
+            return null;
+        }
+
+        foreach ((array) $response->json('data') as $tweet) {
+            if (! is_array($tweet) || ! $this->matchesTweet($tweet, $text, [])) {
+                continue;
+            }
+
+            $replies = array_filter(
+                (array) ($tweet['referenced_tweets'] ?? []),
+                static fn ($ref) => is_array($ref) && ($ref['type'] ?? null) === 'replied_to' && is_scalar($ref['id'] ?? null) && trim((string) $ref['id']) === $parentId,
+            );
+            $id = is_scalar($tweet['id'] ?? null) ? trim((string) $tweet['id']) : '';
+
+            if ($replies === [] || $id === '') {
+                continue;
+            }
+
+            return new CommentResult($id, $this->permalink($id), [
+                'in_reply_to_tweet_id' => $parentId,
+                'data' => $tweet,
+                'recovered' => true,
+                'verified' => true,
+            ]);
+        }
+
+        return null;
     }
 
     // --- Credentials and scopes ---------------------------------------------------

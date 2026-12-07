@@ -298,16 +298,32 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
     protected function addComment(SocialManager $platforms, Dispatcher $events): void
     {
         $store = $this->store();
-        $metadata = $this->metadata;
 
         try {
-            if ($store?->completed($this->commentKey()) !== null) {
-                $this->skip($events, CommentSkipped::REASON_ALREADY_DONE);
+            $done = $store?->completed($this->commentKey());
+        } catch (Throwable $e) {
+            report($e);
+
+            if (! $this->proceedWithoutStore()) {
+                $this->retryUnchecked(new TemporaryException(
+                    'The idempotency store could not be read, so it is unknown whether '.$this->subject().' was already added. It is not sent blind.',
+                    $this->platform,
+                    FailureReason::ServerError,
+                    null,
+                    ['store_unreadable' => true, 'request_sent' => false],
+                    $e,
+                ), $events);
 
                 return;
             }
-        } catch (Throwable $e) {
-            report($e);
+
+            $done = null;
+        }
+
+        if ($done !== null) {
+            $this->alreadyDone($done, $platforms, $events);
+
+            return;
         }
 
         $text = trim($this->comment);
@@ -394,7 +410,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
             $result = new CommentResult(null, null, ['recovered' => true, 'duplicate_refused' => true]);
         } catch (Throwable $e) {
             $this->retryOrFail(new TemporaryException(
-                'Adding the first comment hit an unexpected error: '.$e->getMessage(),
+                'Adding '.$this->subject().' hit an unexpected error: '.$e->getMessage(),
                 $this->platform,
                 FailureReason::Unknown,
                 null,
@@ -406,15 +422,17 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
         }
 
         // The comment exists: record it and announce it. Neither may retry it.
+        $record = PostResult::success(
+            $this->platform,
+            $result->id,
+            $result->url,
+            $result->payload,
+            PostResult::STATE_PUBLISHED,
+            $this->recordKind(),
+        );
+
         try {
-            $store?->markPublished($this->commentKey(), PostResult::success(
-                $this->platform,
-                $result->id,
-                $result->url,
-                $result->payload,
-                PostResult::STATE_PUBLISHED,
-                'comment',
-            ));
+            $store?->markPublished($this->commentKey(), $record);
         } catch (Throwable $e) {
             report($e);
         }
@@ -422,10 +440,81 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
         $this->forgetSent();
 
         try {
-            $events->dispatch(new CommentPublished($this->platform, $this->postId, $result->id, $metadata, $result->url, $result->payload));
+            $events->dispatch($this->publishedEvent($result));
         } catch (Throwable $e) {
             report($e);
         }
+
+        $this->afterPublished($record, $platforms, $events);
+    }
+
+    // --- Hooks (AddThreadReplyJob) ------------------------------------------------
+
+    /** What this job adds, for messages: 'the first comment'. */
+    protected function subject(): string
+    {
+        return 'the first comment';
+    }
+
+    /** The id kind of the store record of what this job added. */
+    protected function recordKind(): string
+    {
+        return 'comment';
+    }
+
+    /** The event announcing what this job added. */
+    protected function publishedEvent(CommentResult $result): object
+    {
+        return new CommentPublished($this->platform, $this->postId, $result->id, $this->metadata, $result->url, $result->payload);
+    }
+
+    /** The event reporting that this job gave up. */
+    protected function failedEvent(SocialPosterException $e): object
+    {
+        return new CommentFailed($this->platform, $this->postId, $e, $this->metadata, max(1, (int) $this->attempts()));
+    }
+
+    /** The event saying why this job added nothing. */
+    protected function skippedEvent(string $reason, ?string $postId): object
+    {
+        return new CommentSkipped($this->platform, $postId, $reason, $this->metadata);
+    }
+
+    /** After the store recorded the comment and its event went out. */
+    protected function afterPublished(PostResult $record, SocialManager $platforms, Dispatcher $events): void
+    {
+        //
+    }
+
+    /**
+     * Whether to go on when the store cannot be read: a first comment does
+     * (its unique and run locks and the platform's own checks remain).
+     */
+    protected function proceedWithoutStore(): bool
+    {
+        return true;
+    }
+
+    /**
+     * Retry later without calling the platform, leaving any "sent" marker of
+     * an earlier attempt as it is; the last attempt reports the failure.
+     */
+    protected function retryUnchecked(TemporaryException $e, Dispatcher $events): void
+    {
+        if ($this->attempts() >= $this->tries || $this->job === null || $this->job instanceof SyncJob) {
+            $this->reportFailure($e, $events);
+
+            return;
+        }
+
+        $this->releaseRunLock();
+        $this->release($this->backoffFor($this->attempts()));
+    }
+
+    /** The store already records what this job adds ($record): an earlier run added it. */
+    protected function alreadyDone(PostResult $record, SocialManager $platforms, Dispatcher $events): void
+    {
+        $this->skip($events, CommentSkipped::REASON_ALREADY_DONE);
     }
 
     /**
@@ -459,7 +548,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
 
             if ($errors !== []) {
                 $this->reportFailure(new PermanentException(
-                    'The first comment was not posted: '.implode(' ', $errors),
+                    ucfirst($this->subject()).' was not posted: '.implode(' ', $errors),
                     $this->platform,
                     FailureReason::InvalidContent,
                     ['comment_errors' => $errors],
@@ -695,7 +784,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
         }
 
         try {
-            $events->dispatch(new CommentFailed($this->platform, $this->postId, $e, $this->metadata, max(1, (int) $this->attempts())));
+            $events->dispatch($this->failedEvent($e));
         } catch (Throwable $inner) {
             report($inner);
         }
@@ -722,9 +811,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
             $exception = $e instanceof SocialPosterException ? $e : $this->workerFailure($e);
 
             $events = Container::getInstance()->make(Dispatcher::class);
-            $events->dispatch(
-                new CommentFailed($this->platform, $this->postId, $exception, $this->metadata, max(1, (int) $this->attempts())),
-            );
+            $events->dispatch($this->failedEvent($exception));
 
             $this->reportRejectedCredentials($exception, $events);
         } catch (Throwable $inner) {
@@ -741,7 +828,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
 
         if ($sent) {
             return new PermanentException(
-                'Adding the first comment '.($timeout ? 'timed out' : 'stopped').' while a call to '.$this->platform->value
+                'Adding '.$this->subject().' '.($timeout ? 'timed out' : 'stopped').' while a call to '.$this->platform->value
                 .' may have posted it, so it was not tried again. Check the post before adding the comment by hand.',
                 $this->platform,
                 FailureReason::OutcomeUnknown,
@@ -751,7 +838,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
         }
 
         return new PermanentException(
-            'Adding the first comment '.($timeout ? 'timed out' : 'stopped').($e !== null ? ': '.$e->getMessage() : '.'),
+            'Adding '.$this->subject().' '.($timeout ? 'timed out' : 'stopped').($e !== null ? ': '.$e->getMessage() : '.'),
             $this->platform,
             $timeout ? FailureReason::Timeout : FailureReason::Unknown,
             $context,
@@ -856,7 +943,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
     protected function skip(Dispatcher $events, string $reason, ?string $postId = ''): void
     {
         try {
-            $events->dispatch(new CommentSkipped($this->platform, $postId === '' ? $this->postId : $postId, $reason, $this->metadata));
+            $events->dispatch($this->skippedEvent($reason, $postId === '' ? $this->postId : $postId));
         } catch (Throwable $e) {
             report($e);
         }
