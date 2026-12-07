@@ -23,7 +23,9 @@ use SocialPoster\Enums\Platform;
  * queued jobs) still unserialize: they simply have no map.
  *
  * $thread: the replies chained under the post on the platforms that have
- * threads (X, Bluesky, Threads), in order. Empty when there is none.
+ * threads (X, Bluesky, Threads), in order, as given: a string for a reply
+ * without media, a ThreadReply for one with (threadReplies() gives them all
+ * as ThreadReply). Empty when there is none.
  */
 final class SocialPost
 {
@@ -34,9 +36,9 @@ final class SocialPost
      * @param  Media[]  $media
      * @param  array<string, mixed>  $metadata
      * @param  array<array-key, PlatformOptions>  $platformOptions  One options object per platform; keyed by each object's platform().
-     * @param  list<string>  $thread  The replies chained under the post, in order.
+     * @param  list<string|ThreadReply>  $thread  The replies chained under the post, in order.
      *
-     * @throws InvalidArgumentException When $platformOptions holds a non-options value or two objects for one platform, or $thread a non-string.
+     * @throws InvalidArgumentException When $platformOptions holds a non-options value or two objects for one platform, or $thread anything but strings and ThreadReply objects.
      */
     public function __construct(
         public readonly array $media = [],
@@ -49,8 +51,8 @@ final class SocialPost
         public readonly array $thread = [],
     ) {
         foreach ($thread as $reply) {
-            if (! is_string($reply)) {
-                throw new InvalidArgumentException('SocialPost thread replies must be strings, got '.get_debug_type($reply).'.');
+            if (! is_string($reply) && ! $reply instanceof ThreadReply) {
+                throw new InvalidArgumentException('SocialPost thread replies must be strings or '.ThreadReply::class.' objects, got '.get_debug_type($reply).'.');
             }
         }
 
@@ -71,6 +73,17 @@ final class SocialPost
 
             $this->platformOptions[$value] = $option;
         }
+    }
+
+    /**
+     * The thread's replies, each as a ThreadReply (a string becomes one
+     * without media).
+     *
+     * @return list<ThreadReply>
+     */
+    public function threadReplies(): array
+    {
+        return array_map(static fn (string|ThreadReply $reply): ThreadReply => ThreadReply::from($reply), $this->thread);
     }
 
     /**
@@ -142,7 +155,9 @@ final class SocialPost
         $this->options = $options instanceof PlatformOptions ? $options : null;
         $this->metadata = is_array($data['metadata'] ?? null) ? $data['metadata'] : [];
         $this->comment = is_string($data['comment'] ?? null) ? $data['comment'] : null;
-        $this->thread = is_array($data['thread'] ?? null) ? array_values(array_filter($data['thread'], 'is_string')) : [];
+        $this->thread = is_array($data['thread'] ?? null)
+            ? array_values(array_filter($data['thread'], static fn ($reply) => is_string($reply) || $reply instanceof ThreadReply))
+            : [];
         $this->platformOptions = [];
 
         foreach ($map as $option) {

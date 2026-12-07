@@ -15,8 +15,9 @@ use SocialPoster\Capabilities\MediaRules;
 use SocialPoster\Capabilities\VideoRules;
 use SocialPoster\Concerns\UploadsInChunks;
 use SocialPoster\Contracts\IdempotencyStore;
+use SocialPoster\Contracts\PlatformOptions;
 use SocialPoster\Contracts\SupportsFirstComment;
-use SocialPoster\Contracts\SupportsThreads;
+use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\Ingestion;
@@ -79,7 +80,7 @@ use SocialPoster\ValueObjects\PublishOutcome;
  * OAuth 1.0a and app-only tokens are not supported. On pay-per-use X API plans
  * every post and reply is billed; a 402 maps to FailureReason::QuotaExceeded.
  */
-class XDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreads
+class XDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreadMedia
 {
     use UploadsInChunks;
 
@@ -1160,6 +1161,15 @@ class XDriver extends AbstractPlatform implements SupportsFirstComment, Supports
             'in_reply_to_tweet_id' => $parentId,
             'data' => is_array($data) ? $data : [],
         ]);
+    }
+
+    /**
+     * A thread reply with media is a post replying to $parent
+     * (reply.in_reply_to_tweet_id).
+     */
+    public function threadReplyOptions(PreparedPost $context, PostResult $parent): PlatformOptions
+    {
+        return new XOptions(replyToTweetId: trim((string) $parent->platformPostId));
     }
 
     /**

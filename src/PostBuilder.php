@@ -27,6 +27,7 @@ use SocialPoster\Contracts\PlatformOptions;
 use SocialPoster\Contracts\SocialPlatform;
 use SocialPoster\Contracts\SupportsComments;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
@@ -50,6 +51,7 @@ use SocialPoster\Idempotency\KeyCollisionException;
 use SocialPoster\Jobs\AddFirstCommentJob;
 use SocialPoster\Jobs\AddThreadReplyJob;
 use SocialPoster\Jobs\PublishToConnectionJob;
+use SocialPoster\Jobs\ThreadChain;
 use SocialPoster\Platforms\AbstractPlatform;
 use SocialPoster\Resolvers\IdentityCredentialsResolver;
 use SocialPoster\ValueObjects\Credentials;
@@ -60,6 +62,7 @@ use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\Published;
 use SocialPoster\ValueObjects\QueuedPost;
 use SocialPoster\ValueObjects\SocialPost;
+use SocialPoster\ValueObjects\ThreadReply;
 use SocialPoster\ValueObjects\ValidationResult;
 use Throwable;
 
@@ -108,7 +111,7 @@ class PostBuilder
 
     protected ?string $comment = null;
 
-    /** @var list<string> */
+    /** @var list<string|ThreadReply> */
     protected array $thread = [];
 
     protected ?string $idempotencyKey = null;
@@ -306,23 +309,29 @@ class PostBuilder
      * elsewhere ThreadReplySkipped (unsupported) says why, and the first
      * comment goes out as usual.
      *
-     * Each reply is its own step once the post is live, validated like a
-     * first comment, retried alone and recorded alone: a reply that fails
-     * stops the thread there (ThreadReplyFailed) without touching the ones
-     * before it, and a publish dispatched again with the same idempotency key
-     * resumes at that reply. Outcomes: ThreadReplyPublished per reply,
-     * ThreadReplyFailed / ThreadReplySkipped when the thread stops early. An
-     * empty list removes the thread.
+     * A reply is a string, or a ThreadReply to carry media:
      *
-     * @param  array<int, string>  $replies
+     *   ->withThread(['1/2 Text', ThreadReply::make('2/2 Chart', 'storage/app/public/chart.png')])
      *
-     * @throws InvalidArgumentException When a reply is not a string.
+     * Each reply is its own step once the post is live, retried alone and
+     * recorded alone: a reply that fails stops the thread there
+     * (ThreadReplyFailed) without touching the ones before it, and a publish
+     * dispatched again with the same idempotency key resumes at that reply.
+     * A reply without media is validated and sent as a first comment is; one
+     * with media is validated and published as a post is (the platform's
+     * media rules, uploads and processing), as a reply. Outcomes:
+     * ThreadReplyPublished per reply, ThreadReplyFailed / ThreadReplySkipped
+     * when the thread stops early. An empty list removes the thread.
+     *
+     * @param  array<int, string|ThreadReply>  $replies
+     *
+     * @throws InvalidArgumentException When a reply is neither a string nor a ThreadReply.
      */
     public function withThread(array $replies): static
     {
         foreach ($replies as $reply) {
-            if (! is_string($reply)) {
-                throw new InvalidArgumentException('withThread() takes strings, got '.get_debug_type($reply).'.');
+            if (! is_string($reply) && ! $reply instanceof ThreadReply) {
+                throw new InvalidArgumentException('withThread() takes strings and '.ThreadReply::class.' objects, got '.get_debug_type($reply).'.');
             }
         }
 
@@ -822,15 +831,17 @@ class PostBuilder
     }
 
     /**
-     * Check every reply of the thread against the driver's CommentRules, and
-     * their number against social.thread_max_replies (25), before anything is
-     * published. Errors go under 'thread' (the count) and 'thread.{index}'
-     * (0-based). A platform without threads is not an error: validate() warns
-     * about it and the publish skips the thread.
+     * Check every reply of the thread before anything is published: one
+     * without media against the driver's CommentRules, one with media as the
+     * post that publishes it (the driver's validate()), and their number
+     * against social.thread_max_replies (25). Errors go under 'thread' (the
+     * count) and 'thread.{index}' (0-based; 'thread.{index}.media.0'... for a
+     * reply's media). A platform without threads is not an error: validate()
+     * warns about it and the publish skips the thread.
      */
     protected function validateThread(SocialPlatform $driver, PreparedPost $post, MessageBag $errors): void
     {
-        $thread = $post->thread();
+        $thread = $post->threadReplies();
 
         if ($thread === [] || ! $driver instanceof SupportsThreads) {
             return;
@@ -847,19 +858,57 @@ class PostBuilder
             $rules = $driver->commentRules($post);
         } catch (Throwable $e) {
             $this->reportQuietly($e);
-
-            return;
-        }
-
-        if ($rules === null) {
-            return;
+            $rules = null;
         }
 
         foreach ($thread as $index => $reply) {
-            $position = $index + 1;
+            $prefix = 'Reply '.($index + 1)." of {$total}: ";
 
-            foreach ($rules->errors($reply) as $message) {
-                $errors->add("thread.{$index}", "Reply {$position} of {$total}: ".str_replace('The comment', 'The reply', $message));
+            if ($reply->hasMedia()) {
+                $this->validateMediaReply($driver, $post, $reply, $index, $prefix, $errors);
+
+                continue;
+            }
+
+            foreach ($rules?->errors($reply->text) ?? [] as $message) {
+                $errors->add("thread.{$index}", $prefix.str_replace('The comment', 'The reply', $message));
+            }
+        }
+    }
+
+    /**
+     * A reply with media, validated as the post that publishes it (its text
+     * as the caption). Its errors go under 'thread.{index}' (the caption) or
+     * 'thread.{index}.{key}' (its media); a credentials error (a scope only
+     * media needs) keeps its own key, once.
+     */
+    protected function validateMediaReply(SupportsThreads&SocialPlatform $driver, PreparedPost $post, ThreadReply $reply, int $index, string $prefix, MessageBag $errors): void
+    {
+        $name = $post->platform->value;
+
+        if (! $driver instanceof SupportsThreadMedia) {
+            $errors->add("thread.{$index}", $prefix."{$name} takes no media in thread replies.");
+
+            return;
+        }
+
+        try {
+            $replyErrors = $driver->validate(new PreparedPost($post->platform, $reply->toPost($post->metadata()), $post->credentials));
+        } catch (Throwable $e) {
+            $this->reportQuietly($e);
+            $errors->add("thread.{$index}", $prefix."validation could not run for {$name}: ".$e->getMessage());
+
+            return;
+        }
+
+        foreach ($replyErrors->messages() as $key => $messages) {
+            foreach ($messages as $message) {
+                // MessageBag::add() drops a message the key already has.
+                $errors->add(match (true) {
+                    str_starts_with($key, 'credentials') => $key,
+                    $key === 'caption' => "thread.{$index}",
+                    default => "thread.{$index}.{$key}",
+                }, str_starts_with($key, 'credentials') ? $message : $prefix.$message);
             }
         }
     }
@@ -1948,8 +1997,7 @@ class PostBuilder
      */
     protected function threadInline(SocialPlatform $driver, PreparedPost $post, PostResult $result): bool
     {
-        $thread = $post->thread();
-        $total = count($thread);
+        $total = count($post->thread());
         $platform = $post->platform;
         $metadata = $post->metadata();
         $run = $this->runs[$platform->value] ?? null;
@@ -2013,19 +2061,34 @@ class PostBuilder
             return true;
         }
 
-        $job = new AddThreadReplyJob(
-            $platform,
-            $parentId,
-            $thread[$position - 1],
-            $post->credentials,
-            $metadata,
-            $post->post,
-            $parent,
-            $key,
-            $run['correlation_id'] ?? null,
-            $position,
-            $postId,
-        );
+        // A reply with media is published as a post is (PublishThreadReplyJob),
+        // without validating it again: the builder did (validateThread()),
+        // unless withoutValidation() said not to.
+        try {
+            $job = ThreadChain::job(
+                $driver,
+                $platform,
+                $post->post,
+                $post->credentials,
+                $parent,
+                $key,
+                $run['correlation_id'] ?? null,
+                $position,
+                $postId,
+                true,
+            );
+        } catch (Throwable $e) {
+            $this->reportQuietly($e);
+            $this->safeDispatch(new ThreadReplyFailed($platform, $postId, $e instanceof SocialPosterException ? $e : new PermanentException(
+                "Reply {$position} of the thread could not be started: ".$e->getMessage(),
+                $platform,
+                FailureReason::Unknown,
+                ['unexpected' => true, 'exception' => $e::class],
+                $e,
+            ), $position, $total, $metadata));
+
+            return true;
+        }
 
         $minDelay = $rules->minDelaySeconds;
         $job->minDelay = $minDelay;
@@ -2044,14 +2107,14 @@ class PostBuilder
             }
 
             $this->sleep($minDelay);
-            $job->handle($this->manager, $this->events);
+            ThreadChain::runInline($job, $this->manager, $this->events);
 
             return true;
         }
 
         if ($this->inlineComments() && $minDelay <= 0) {
             // The job's own handle(), which runs the next replies in-process too.
-            $job->handle($this->manager, $this->events);
+            ThreadChain::runInline($job, $this->manager, $this->events);
 
             return true;
         }

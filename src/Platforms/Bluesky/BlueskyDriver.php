@@ -14,8 +14,9 @@ use SocialPoster\Capabilities\ImageRules;
 use SocialPoster\Capabilities\MediaRules;
 use SocialPoster\Capabilities\VideoRules;
 use SocialPoster\Contracts\AuthorizesRequests;
+use SocialPoster\Contracts\PlatformOptions;
 use SocialPoster\Contracts\SupportsFirstComment;
-use SocialPoster\Contracts\SupportsThreads;
+use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\MediaType;
@@ -74,7 +75,7 @@ use Throwable;
  *
  * @see https://docs.bsky.app/docs/advanced-guides/posts
  */
-class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreads
+class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreadMedia
 {
     public const POST_COLLECTION = 'app.bsky.feed.post';
 
@@ -1461,6 +1462,19 @@ class BlueskyDriver extends AbstractPlatform implements SupportsFirstComment, Su
         $result = $this->createComment($context, $did, $rkey, $record);
 
         return new CommentResult($result->id, $result->url, $result->payload + ['reply_root' => $rootRef]);
+    }
+
+    /**
+     * A thread reply with media is a post replying to $parent, under the
+     * thread's root (from $parent's reply_root, else $parent itself), in the
+     * post's languages. The parent's cid is read from its record only when
+     * $parent lacks it.
+     */
+    public function threadReplyOptions(PreparedPost $context, PostResult $parent): PlatformOptions
+    {
+        [$parentRef, $rootRef] = $this->replyRefs($context, $parent);
+
+        return new BlueskyOptions(langs: $this->options($context)?->langs, replyTo: $parentRef + ['root' => $rootRef]);
     }
 
     /**

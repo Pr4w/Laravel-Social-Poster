@@ -8,6 +8,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 use SocialPoster\Contracts\AuthorizesRequests;
+use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Exceptions\PermanentException;
@@ -1313,4 +1314,42 @@ it('does not read the quota unless asked', function () {
     K::driver()->publish(K::post());
 
     expect(K::routes())->toBe(['POST 1784/threads']);
+});
+
+it('answers a thread reply with media through reply_to_id', function () {
+    $options = K::driver()->threadReplyOptions(K::post(), PostResult::success(Platform::Threads, ' 1789 '));
+
+    expect(K::driver())->toBeInstanceOf(SupportsThreadMedia::class)
+        ->and($options)->toBeInstanceOf(ThreadsOptions::class)
+        ->and($options->replyToId)->toBe('1789');
+});
+
+it('checks the reply quota, not the posts quota, before a post published as a reply', function () {
+    config(['social.api.threads.check_quota' => true]);
+    K::fake(['GET 1784/threads_publishing_limit' => [['data' => [[
+        'quota_usage' => 3, 'config' => ['quota_total' => 250, 'quota_duration' => 86400],
+        'reply_quota_usage' => 1000, 'reply_config' => ['quota_total' => 1000, 'quota_duration' => 86400],
+    ]]]]]);
+
+    $e = K::catch(fn () => K::driver()->publish(K::post(options: new ThreadsOptions(replyToId: '1789'))));
+
+    expect($e)->toBeInstanceOf(PermanentException::class)
+        ->and($e->reason)->toBe(FailureReason::RateLimited)
+        ->and($e->getMessage())->toContain('reply quota reached (1000 of 1000 replies in the last 24 hours)')
+        ->and($e->context)->toMatchArray(['quota_usage' => 1000, 'quota_total' => 1000, 'quota_duration' => 86400]);
+    Http::assertNotSent(fn (Request $r) => $r->method() === 'POST');
+});
+
+it('publishes a reply while the posts quota is used up', function () {
+    config(['social.api.threads.check_quota' => true]);
+    K::fake([
+        'GET 1784/threads_publishing_limit' => [['data' => [[
+            'quota_usage' => 250, 'config' => ['quota_total' => 250],
+            'reply_quota_usage' => 3, 'reply_config' => ['quota_total' => 1000],
+        ]]]],
+        'POST 1784/threads' => [['id' => 'C1']],
+    ]);
+
+    expect(K::driver()->publish(K::post(options: new ThreadsOptions(replyToId: '1789'))))->toBeInstanceOf(Pending::class)
+        ->and(K::catch(fn () => K::driver()->publish(K::post()))->getMessage())->toContain('publishing quota reached (250 of 250 posts');
 });

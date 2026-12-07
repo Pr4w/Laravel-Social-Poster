@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.3.0] - 2026-12-07
+
+### Added
+
+- Thread replies with media: `->withThread(['1/3 Text', ThreadReply::make('2/3 Chart', 'chart.png')])`.
+  A reply with media is published like a post, as a reply to the one before it
+  (`PublishThreadReplyJob`, through the driver's `publish()` / `resume()`: uploads, processing, the
+  recovery of a lost create), and recorded under the same `{key}:reply:{position}` as a text reply,
+  so it is retried alone and a new dispatch resumes the thread the same way. Its events stay the
+  thread's (`ThreadReplyPublished` / `ThreadReplyFailed`); `PostProcessing`, `PostRetrying` and
+  `PostDeduplicated` are not sent for it. `validate()` checks it as the post that publishes it
+  (`thread.{index}`, `thread.{index}.media.{n}`); the comment rules still skip it where they skip a
+  text reply (a missing scope). One left with an unknown outcome is reopened by the next dispatch with
+  the same key, as `reconcile()` reopens a post: the driver looks for it before creating it again.
+  Drivers opt in with `SupportsThreadMedia`
+  (`threadReplyOptions()`): X, Bluesky and Threads. `SocialPost::threadReplies()`,
+  `PreparedPost::threadReplies()`; `SocialPosterFake::assertThreaded()` takes `ThreadReply` objects.
+
+### Changed
+
+- Threads: with `api.threads.check_quota`, a post published as a reply (`ThreadsOptions::$replyToId`)
+  is checked against the reply quota instead of the posts quota.
+- A thread reply job no longer queues the next reply when the store already records it (a copy of a
+  step the thread went past), so a redelivered job does not start a second chain.
+
 ## [1.2.0] - 2026-12-07
 
 ### Added
@@ -494,6 +519,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.3.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.10...v1.2.0
 [1.1.10]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.9...v1.1.10
 [1.1.9]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.8...v1.1.9

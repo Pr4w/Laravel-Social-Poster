@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use SocialPoster\Capabilities\CommentRules;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Exceptions\PermanentException;
@@ -339,4 +340,22 @@ it('falls back to the AppView for a parent whose PDS cannot be found', function 
     bskyDriver()->addFirstComment(bskyPost('x'), bskyParent([], 'at://did:plc:other/app.bsky.feed.post/3aaaaaaaaaa2a'), 'Reply');
 
     expect(bskySent('createRecord')[0]->data()['record']['reply']['parent']['cid'])->toBe('bafyappview');
+});
+
+it('answers a thread reply with media through replyTo, under the thread root', function () {
+    Http::fake();
+    $driver = bskyDriver();
+    $postRef = ['uri' => BSKY_PARENT_URI, 'cid' => BSKY_CID];
+    $root = ['uri' => 'at://'.BSKY_DID.'/app.bsky.feed.post/3m5kqzw7yx2aa', 'cid' => BSKY_CID];
+
+    $first = $driver->threadReplyOptions(bskyPost('x', [], new BlueskyOptions(langs: ['fr'])), bskyParent());
+    $later = $driver->threadReplyOptions(bskyPost('x'), bskyParent(['uri' => BSKY_PARENT_URI, 'cid' => BSKY_CID, 'reply_root' => $root]));
+
+    expect($driver)->toBeInstanceOf(SupportsThreadMedia::class)
+        ->and($first)->toBeInstanceOf(BlueskyOptions::class)
+        ->and($first->replyTo)->toBe($postRef + ['root' => $postRef])
+        ->and($first->langs)->toBe(['fr'])
+        ->and($later->replyTo)->toBe($postRef + ['root' => $root])
+        ->and($later->langs)->toBeNull();
+    Http::assertNothingSent();
 });

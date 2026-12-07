@@ -17,8 +17,9 @@ use SocialPoster\Capabilities\ImageRules;
 use SocialPoster\Capabilities\MediaRules;
 use SocialPoster\Capabilities\VideoRules;
 use SocialPoster\Concerns\TalksToMetaGraph;
+use SocialPoster\Contracts\PlatformOptions;
 use SocialPoster\Contracts\SupportsFirstComment;
-use SocialPoster\Contracts\SupportsThreads;
+use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\Ingestion;
@@ -80,7 +81,7 @@ use Throwable;
  * (a carousel counts as one post). publishingQuota() reads the usage; set
  * social.api.threads.check_quota to refuse a post up front once the quota is used.
  */
-class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreads
+class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, SupportsThreadMedia
 {
     use TalksToMetaGraph;
 
@@ -223,10 +224,13 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, Su
             $errors->add('comment', "Threads allows at most {$maxLinks} links in a reply; this one has {$commentLinks}.");
         }
 
-        // So does every reply of a thread (->withThread()).
-        $thread = $post->thread();
+        // So does every reply of a thread (->withThread()); one with media is
+        // validated as the post that publishes it, its caption included.
+        $thread = $post->threadReplies();
 
-        foreach ($thread as $index => $reply) {
+        foreach ($thread as $index => $entry) {
+            $reply = $entry->hasMedia() ? '' : $entry->text;
+
             if (trim($reply) !== '' && ($replyLinks = $this->countLinks(trim($reply), null)) > $maxLinks) {
                 $errors->add("thread.{$index}", 'Reply '.($index + 1).' of '.count($thread).": Threads allows at most {$maxLinks} links in a reply; this one has {$replyLinks}.");
             }
@@ -1275,6 +1279,12 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, Su
         ]);
     }
 
+    /** A thread reply with media is a post replying to $parent (reply_to_id). */
+    public function threadReplyOptions(PreparedPost $context, PostResult $parent): PlatformOptions
+    {
+        return new ThreadsOptions(replyToId: trim((string) $parent->platformPostId));
+    }
+
     /**
      * The account's own reply to $parentId with $text, from its newest
      * replies (GET {account}/replies, which lists only the account's own
@@ -1617,21 +1627,28 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, Su
             return;
         }
 
-        if ($quota['quota_usage'] === null || $quota['quota_total'] === null || $quota['quota_usage'] < $quota['quota_total']) {
+        // A post published as a reply (a thread reply with media) counts
+        // against the reply quota, not the posts'.
+        $prefix = $this->replyTarget($post) !== null ? 'reply_' : '';
+        $usage = $quota[$prefix.'quota_usage'];
+        $total = $quota[$prefix.'quota_total'];
+
+        if ($usage === null || $total === null || $usage < $total) {
             return;
         }
 
         // A rolling window: the reset time is unknown, so the hint is a guess.
         $hint = max(60, (int) $this->apiConfig('quota_retry_after', 3600));
+        $what = $prefix === '' ? 'posts' : 'replies';
 
         throw new PermanentException(
-            "Threads publishing quota reached ({$quota['quota_usage']} of {$quota['quota_total']} posts in the last 24 hours); try again later.",
+            'Threads '.($prefix === '' ? 'publishing' : 'reply')." quota reached ({$usage} of {$total} {$what} in the last 24 hours); try again later.",
             Platform::Threads,
             FailureReason::RateLimited,
             [
-                'quota_usage' => $quota['quota_usage'],
-                'quota_total' => $quota['quota_total'],
-                'quota_duration' => $quota['quota_duration'],
+                'quota_usage' => $usage,
+                'quota_total' => $total,
+                'quota_duration' => $quota[$prefix.'quota_duration'],
                 'retry_after_hint' => $hint,
                 'retry_at' => Carbon::now()->addSeconds($hint)->utc()->format('Y-m-d\TH:i:s\Z'),
             ],

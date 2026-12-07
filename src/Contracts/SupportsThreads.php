@@ -14,5 +14,8 @@ namespace SocialPoster\Contracts;
  * PostResult built from that reply's CommentResult (its id, url and payload).
  * A driver that needs more than the id to reply (Bluesky: the thread root)
  * puts it in the CommentResult payload, and reads it back from the parent.
+ *
+ * That is for replies without media; a driver that also takes replies with
+ * media implements SupportsThreadMedia.
  */
 interface SupportsThreads extends SupportsFirstComment {}

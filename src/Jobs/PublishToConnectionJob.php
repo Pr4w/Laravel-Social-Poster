@@ -205,6 +205,14 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
      */
     public bool $commitSent = false;
 
+    /**
+     * Whether the thread's replies with media skip validation when they run:
+     * the choice of the dispatch that started this chain (its continuations
+     * skip their own validation). Null: this job's skipValidation. The
+     * builder validates replies itself, so its jobs skip.
+     */
+    public ?bool $skipThreadValidation = null;
+
     /** Do not run the driver before this unix time (waits longer than one queue delay). */
     public ?int $notBefore = null;
 
@@ -1957,8 +1965,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
      */
     protected function dispatchThread(SupportsThreads $driver, PostResult $result): void
     {
-        $thread = $this->post->thread;
-        $total = count($thread);
+        $total = count($this->post->thread);
         $postId = $result->platformPostId !== null && trim($result->platformPostId) !== '' ? $result->platformPostId : null;
         $skip = fn (string $reason, int $position = 1) => $this->safeDispatch(new ThreadReplySkipped($this->platform, $postId, $reason, $position, $total, $this->post->metadata));
 
@@ -2024,19 +2031,32 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
             $delay = max($delay, (int) static::config()('social.comment_processing_delay', 300));
         }
 
-        $job = new AddThreadReplyJob(
-            $this->platform,
-            $parentId,
-            $thread[$position - 1],
-            $this->credentials,
-            $this->post->metadata,
-            $this->post,
-            $parent,
-            $key,
-            $this->correlationId,
-            $position,
-            $postId,
-        );
+        // A reply with media is published as a post is (PublishThreadReplyJob).
+        try {
+            $job = ThreadChain::job(
+                $driver,
+                $this->platform,
+                $this->post,
+                $this->credentials,
+                $parent,
+                $key,
+                $this->correlationId,
+                $position,
+                $postId,
+                $this->skipThreadValidation ?? $this->skipValidation,
+            );
+        } catch (Throwable $e) {
+            $this->reportQuietly($e);
+            $this->safeDispatch(new ThreadReplyFailed($this->platform, $postId, $e instanceof SocialPosterException ? $e : new PermanentException(
+                "Reply {$position} of the thread could not be queued: ".$this->redact($e->getMessage()),
+                $this->platform,
+                FailureReason::Unknown,
+                ['unexpected' => true, 'exception' => $e::class],
+                $e,
+            ), $position, $total, $this->post->metadata));
+
+            return;
+        }
 
         $job->minDelay = $minimum;
         $this->propagateQueue($job);
@@ -2134,6 +2154,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
         );
 
         $next->owner = $this->ownerToken();
+        $next->skipThreadValidation = $this->skipThreadValidation ?? $this->skipValidation;
         $next->commits = (bool) $o['commits'];
         $next->committed = (bool) $o['committed'];
         $next->deadline = $int($o['deadline']);

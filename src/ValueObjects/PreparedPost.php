@@ -55,13 +55,25 @@ final class PreparedPost
     }
 
     /**
-     * The replies chained under the post (->withThread()), in order.
+     * The text of each reply chained under the post (->withThread()), in
+     * order; threadReplies() has their media too.
      *
      * @return list<string>
      */
     public function thread(): array
     {
-        return $this->post->thread;
+        return array_map(static fn (ThreadReply $reply): string => $reply->text, $this->post->threadReplies());
+    }
+
+    /**
+     * The replies chained under the post (->withThread()), in order, with
+     * their media.
+     *
+     * @return list<ThreadReply>
+     */
+    public function threadReplies(): array
+    {
+        return $this->post->threadReplies();
     }
 
     /** @return array{media: Media[], caption: ?string, title: ?string, metadata: array<string, mixed>} */

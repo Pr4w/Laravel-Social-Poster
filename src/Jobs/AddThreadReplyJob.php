@@ -3,18 +3,13 @@
 namespace SocialPoster\Jobs;
 
 use Illuminate\Container\Container;
-use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
-use Illuminate\Contracts\Bus\QueueingDispatcher;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Queue\Jobs\SyncJob;
 use SocialPoster\Contracts\IdempotencyStore;
-use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
-use SocialPoster\Events\CommentSkipped;
 use SocialPoster\Events\ThreadReplyFailed;
 use SocialPoster\Events\ThreadReplyPublished;
 use SocialPoster\Events\ThreadReplySkipped;
-use SocialPoster\Exceptions\PermanentException;
 use SocialPoster\Exceptions\SocialPosterException;
 use SocialPoster\SocialManager;
 use SocialPoster\ValueObjects\CommentResult;
@@ -51,6 +46,9 @@ use Throwable;
  * swallow it. The first reply of a dispatch keeps the unique lock, so a
  * publish sent again while the thread is queued adds no second chain.
  *
+ * A reply with media is a PublishThreadReplyJob instead (ThreadChain::job()),
+ * recorded under the same key.
+ *
  * Events: ThreadReplyPublished per reply, ThreadReplyFailed or
  * ThreadReplySkipped when the thread stops early. Not the Comment* events.
  */
@@ -64,6 +62,9 @@ class AddThreadReplyJob extends AddFirstCommentJob
 
     /** The platform's minimum seconds between two replies (CommentRules::$minDelaySeconds). */
     public int $minDelay = 0;
+
+    /** The post was dispatched without validation (withoutValidation()): so is a later reply with media. */
+    public bool $skipReplyValidation = false;
 
     /**
      * @param  string  $parentId  What this reply answers: the post for the first reply, the previous reply after that.
@@ -132,9 +133,7 @@ class AddThreadReplyJob extends AddFirstCommentJob
 
     public function commentKey(): string
     {
-        return $this->idempotencyKey !== null
-            ? static::replyKeyFor($this->idempotencyKey, $this->position)
-            : 'social-poster:reply:'.$this->platform->value.':'.$this->rootPostId.':'.$this->position;
+        return ThreadChain::replyKey($this->idempotencyKey, $this->platform, $this->rootPostId, $this->position);
     }
 
     /** @return list<string> */
@@ -243,83 +242,29 @@ class AddThreadReplyJob extends AddFirstCommentJob
     }
 
     /**
-     * Queue the next reply, answering $previous (this reply, as recorded).
-     * Run in-process when this one was (postNow() with inlineComment()). A
-     * reply whose id is unknown (recovered from a duplicate refusal) cannot
-     * be answered: the thread stops with ThreadReplySkipped (no_post_id).
+     * Queue the next reply, answering $previous (this reply, as recorded):
+     * ThreadChain::next(). Run in-process when this one was (postNow() with
+     * inlineComment()).
      */
     protected function queueNext(PostResult $previous, SocialManager $platforms, Dispatcher $events, ?bool $inline = null): void
     {
-        $inline ??= $this->job === null;
-
-        $thread = $this->post->thread ?? [];
-        $position = $this->position + 1;
-
-        if ($position > count($thread)) {
-            return;
-        }
-
-        $parentId = trim((string) $previous->platformPostId);
-
-        if ($parentId === '') {
-            $this->announce($events, new ThreadReplySkipped($this->platform, $this->rootPostId, CommentSkipped::REASON_NO_POST_ID, $position, count($thread), $this->metadata));
-
-            return;
-        }
-
-        try {
-            $next = new self(
-                $this->platform,
-                $parentId,
-                $thread[$position - 1],
-                $this->credentials,
-                $this->metadata,
-                $this->post ?? new SocialPost,
-                $previous->withMetadata([]),
-                $this->idempotencyKey,
-                $this->correlationId,
-                $position,
-                $this->rootPostId,
-            );
-
-            $next->connection = $this->connection;
-            $next->queue = $this->queue;
-            $next->minDelay = $this->minDelay;
-
-            if ($inline) {
-                $next->handle($platforms, $events);
-
-                return;
-            }
-
-            $delay = max(static::threadDelay(), $this->minDelay);
-            $next->uniqueFor = max($next->uniqueFor, $delay + 3600);
-
-            if ($delay > 0 && ! $this->job instanceof SyncJob) {
-                $next->delay($delay);
-            }
-
-            // Straight to the queue, without the unique lock: the run lock and
-            // the store record keep the reply single, and a lock a lost job
-            // left behind cannot swallow the rest of the thread.
-            $bus = Container::getInstance()->make(BusDispatcher::class);
-
-            if ($bus instanceof QueueingDispatcher) {
-                $bus->dispatchToQueue($next);
-            } else {
-                $bus->dispatch($next);
-            }
-        } catch (Throwable $e) {
-            report($e);
-
-            $this->announce($events, new ThreadReplyFailed($this->platform, $this->rootPostId, new PermanentException(
-                "Reply {$position} of the thread could not be queued: ".$e->getMessage(),
-                $this->platform,
-                FailureReason::Unknown,
-                ['unexpected' => true, 'exception' => $e::class],
-                $e,
-            ), $position, count($thread), $this->metadata));
-        }
+        ThreadChain::next(
+            $this->platform,
+            $this->post ?? new SocialPost,
+            $this->credentials,
+            $previous,
+            $this->idempotencyKey,
+            $this->correlationId,
+            $this->position,
+            $this->rootPostId,
+            $this->minDelay,
+            $this->skipReplyValidation,
+            $this->connection,
+            $this->queue,
+            $inline ?? $this->job === null,
+            ! $this->job instanceof SyncJob,
+            $events,
+        );
     }
 
     /** Seconds between two replies (and before the first): social.thread_delay. */

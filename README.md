@@ -843,8 +843,18 @@ yours to write. Elsewhere the thread is skipped (`ThreadReplySkipped`, `unsuppor
 out alone, with its first comment if it has one. Where the thread is posted, it replaces the first
 comment (`CommentSkipped`, reason `thread`). `validate()` warns about both.
 
-- Each reply is validated like a first comment on that platform (`thread.0`, `thread.1`... in
-  `validate()`), and `social.thread_max_replies` (25) caps their number. Replies are text only.
+- A reply can carry media: `ThreadReply::make('2/3 The chart', 'storage/app/public/chart.png')` (paths,
+  URLs or `Media` objects, as `->media()` takes). Such a reply is published like a post, as a reply
+  (`PublishThreadReplyJob`): the platform's media rules, uploads and processing, and the post's
+  recovery of a lost create. Its outcome is still `ThreadReplyPublished` / `ThreadReplyFailed`, never
+  `PostPublished` / `PostFailed`. It is skipped where a text reply would be (a missing
+  `threads_manage_replies`...). When its outcome is unknown (`possiblyPublished`), dispatching the
+  post again looks for it on the platform before creating it, as `reconcile()` does for a post. On
+  Threads it counts against the reply quota.
+- A reply without media is validated like a first comment on that platform, one with media like the
+  post that publishes it (`thread.0`, `thread.1`, `thread.1.media.0`... in `validate()`), and
+  `social.thread_max_replies` (25) caps their number. A post sent `withoutValidation()` sends its
+  replies without it too.
 - Each reply is its own job (`AddThreadReplyJob`), queued when the one before it is live, after
   `social.thread_delay` (0 s) or the platform's minimum. With `postNow()->inlineComment()` the whole
   thread runs in-process, in the request, without delays or retries; on the `sync` queue connection,

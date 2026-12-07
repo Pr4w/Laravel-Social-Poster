@@ -17,10 +17,12 @@ use SocialPoster\Support\Text\ThreadsCounter;
 use SocialPoster\Tests\ThreadsFixtures\ThreadsKit as K;
 use SocialPoster\ValueObjects\CommentResult;
 use SocialPoster\ValueObjects\Credentials;
+use SocialPoster\ValueObjects\Media;
 use SocialPoster\ValueObjects\Pending;
 use SocialPoster\ValueObjects\PostResult;
 use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\SocialPost;
+use SocialPoster\ValueObjects\ThreadReply;
 
 require_once __DIR__.'/../../Fixtures/threads/ThreadsKit.php';
 
@@ -245,6 +247,12 @@ it('checks the link limit of every reply of a thread', function () {
 
     expect($errors->has('thread.0'))->toBeFalse()
         ->and($errors->get('thread.1'))->toBe(['Reply 2 of 2: Threads allows at most 5 links in a reply; this one has 6.']);
+
+    // A reply with media is checked as the post that publishes it (the
+    // builder's validateThread()), not here a second time.
+    $withMedia = new PreparedPost(Platform::Threads, new SocialPost(caption: 'Hello', thread: [ThreadReply::make($links, Media::image('https://cdn.example.test/a.png'))]), new Credentials(['account_id' => '1784', 'access_token' => K::TOKEN]));
+
+    expect(K::driver()->validate($withMedia)->has('thread.0'))->toBeFalse();
 });
 
 it('retries a lost reply publish when the container is still FINISHED after every read', function () {

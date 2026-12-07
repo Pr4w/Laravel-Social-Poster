@@ -21,6 +21,7 @@ use SocialPoster\ValueObjects\Credentials;
 use SocialPoster\ValueObjects\PostResult;
 use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\SocialPost;
+use SocialPoster\ValueObjects\ThreadReply;
 use SocialPoster\ValueObjects\ValidationResult;
 
 /**
@@ -289,10 +290,12 @@ class SocialPosterFake extends Poster
 
     /**
      * A post to $platform was published with a thread (->withThread()): any
-     * thread, exactly these replies in order, or one the callback accepts (it
-     * receives the replies and the PreparedPost).
+     * thread, exactly these replies in order (strings, or ThreadReply objects
+     * to check their media too; a string matches a reply without media), or
+     * one the callback accepts (it receives the replies' texts and the
+     * PreparedPost, whose threadReplies() has their media).
      *
-     * @param  list<string>|callable|null  $replies
+     * @param  list<string|ThreadReply>|callable|null  $replies
      */
     public function assertThreaded(Platform|string $platform, array|callable|null $replies = null): void
     {
@@ -307,7 +310,14 @@ class SocialPosterFake extends Poster
                 return true;
             }
 
-            return is_array($replies) ? $thread === $replies : (bool) $replies($thread, $post);
+            if (! is_array($replies)) {
+                return (bool) $replies($thread, $post);
+            }
+
+            $expected = array_map(static fn (mixed $reply): ThreadReply => $reply instanceof ThreadReply ? $reply : new ThreadReply((string) $reply), array_values($replies));
+
+            // Strictly: the same texts and media, as serialized.
+            return serialize($post->threadReplies()) === serialize($expected);
         });
 
         PHPUnit::assertNotEmpty(
