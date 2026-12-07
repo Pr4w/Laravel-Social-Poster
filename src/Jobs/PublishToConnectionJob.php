@@ -24,6 +24,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use LogicException;
+use SocialPoster\Concerns\RestoresJobProperties;
 use SocialPoster\Contracts\AtomicIdempotencyStore;
 use SocialPoster\Contracts\CredentialsResolver;
 use SocialPoster\Contracts\IdempotencyStore;
@@ -128,6 +129,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
     use Dispatchable;
     use InteractsWithQueue;
     use Queueable;
+    use RestoresJobProperties;
     use SerializesModels {
         __serialize as protected serializeProperties;
     }
@@ -2595,5 +2597,16 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
         unset($values["\0*\0run"]);
 
         return $values;
+    }
+
+    /**
+     * The payload's properties, each set through the class that declares it,
+     * so a subclass unserializes on PHP 8.2 and 8.3 (RestoresJobProperties).
+     *
+     * @param  array<string, mixed>  $values
+     */
+    public function __unserialize(array $values): void
+    {
+        $this->restoreProperties($values);
     }
 }

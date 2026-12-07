@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.3.1] - 2026-12-07
+
+### Fixed
+
+- On PHP 8.2 and 8.3, every queued thread reply (`AddThreadReplyJob` since 1.2.0, `PublishThreadReplyJob`
+  since 1.3.0) failed before it ran: unserializing it threw "Cannot initialize readonly property ...
+  from scope ...", so the thread stopped after the post and the job ended in `failed_jobs`.
+  Laravel's `SerializesModels` sets each property through the payload's class, and before PHP 8.4 only
+  the class that declares a readonly property may initialize it. The jobs now set each property through
+  its declaring class (`RestoresJobProperties`). PHP 8.4 and later were not affected, nor were replies
+  run in-process (`postNow()->inlineComment()`).
+
 ## [1.3.0] - 2026-12-07
 
 ### Added
@@ -519,6 +531,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.3.1]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.10...v1.2.0
 [1.1.10]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.9...v1.1.10

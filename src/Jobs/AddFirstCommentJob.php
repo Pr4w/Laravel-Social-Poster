@@ -17,6 +17,7 @@ use Illuminate\Queue\Jobs\FakeJob;
 use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Cache;
+use SocialPoster\Concerns\RestoresJobProperties;
 use SocialPoster\Contracts\CredentialsResolver;
 use SocialPoster\Contracts\IdempotencyStore;
 use SocialPoster\Contracts\SocialPlatform;
@@ -107,6 +108,7 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
     use Dispatchable;
     use InteractsWithQueue;
     use Queueable;
+    use RestoresJobProperties;
     use SerializesModels {
         __serialize as protected serializeProperties;
     }
@@ -1028,5 +1030,16 @@ class AddFirstCommentJob implements ShouldBeUnique, ShouldQueue
         unset($values["\0*\0runLock"], $values["\0*\0recovering"], $values["\0*\0usedCredentials"]);
 
         return $values;
+    }
+
+    /**
+     * The payload's properties, each set through the class that declares it,
+     * so a subclass unserializes on PHP 8.2 and 8.3 (RestoresJobProperties).
+     *
+     * @param  array<string, mixed>  $values
+     */
+    public function __unserialize(array $values): void
+    {
+        $this->restoreProperties($values);
     }
 }

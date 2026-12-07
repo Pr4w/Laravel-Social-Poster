@@ -861,3 +861,15 @@ it('unserializes a reply whose payload lacks a field', function () {
         ->and($reply->media)->toBe([])
         ->and(unserialize(serialize(ThreadReply::make('a', 'https://cdn.example.test/a.png')))->media[0]->source)->toBe('https://cdn.example.test/a.png');
 });
+
+it('unserializes both reply jobs from a queue payload on every supported PHP', function () {
+    // Before PHP 8.4 only the declaring class may initialize a readonly
+    // property: the parent's, set from the subclass, used to throw.
+    $media = unserialize(serialize(mediaJob()));
+    $text = unserialize(serialize(ThreadChain::job(new MediaThreadDriver, Platform::X, root(), Credentials::make(creds()), PostResult::success(Platform::X, 'post-1'), 'k', null, 1, 'post-1')));
+
+    expect($media)->toBeInstanceOf(PublishThreadReplyJob::class)
+        ->and([$media->platform, $media->post->caption, $media->position, $media->rootKey, $media->total()])->toBe([Platform::X, '2/3 Chart', 2, 'k', 3])
+        ->and($text)->toBeInstanceOf(AddThreadReplyJob::class)
+        ->and([$text->platform, $text->comment, $text->position, $text->commentKey()])->toBe([Platform::X, '1/3 Text', 1, 'k:reply:1']);
+});
