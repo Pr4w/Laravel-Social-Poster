@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.5.0] - 2026-12-14
+
+### Added
+
+- Instagram accounts that cannot be tagged (2207018: a private profile or a wrong username, in
+  `collaborators` or `user_tags`) are named in the failure: `FailureReason::InvalidContent` and
+  context `untaggable`. Before, the failure was `Unknown` with Meta's raw message.
+- `api.instagram.drop_untaggable` (off by default): publish without those accounts. They are taken
+  out of the collaborators and user tags, and the container is created again.
+- `PostResult::issues()` and `hasIssues()`: what a live post went out without. This covers the
+  accounts removed and what Instagram's `media_publish` reports in `config_issue` (user tags or
+  caption dropped) and `caption_add_on_attachment_status` (poll or prompt dropped). Before, such a
+  post looked fully published.
+
+### Fixed
+
+- Instagram 2207035 to 2207037 are worded as product tag errors. They no longer mention user tags.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added
@@ -571,6 +589,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.5.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.2.0...v1.3.0

@@ -91,6 +91,10 @@
         "status": 400,
         "body": {"error": {"message": "Thumbnail offset is invalid.", "type": "OAuthException", "code": 1, "error_subcode": 2207057, "error_user_title": "Invalid thumbnail offset", "fbtrace_id": "U4vW5xY6"}}
     },
+    "untaggable": {
+        "status": 400,
+        "body": {"error": {"message": "Invalid user id", "type": "OAuthException", "code": 110, "error_subcode": 2207018, "is_transient": false, "error_user_title": "Cannot load user with a private profile or invalid username", "error_user_msg": "The following user(s) cannot be accessed: private.account", "fbtrace_id": "W1xY2zA3"}}
+    },
     "product_tags": {
         "status": 400,
         "body": {"error": {"message": "The product tags are invalid.", "type": "OAuthException", "code": 100, "error_subcode": 2207035, "fbtrace_id": "V7wX8yZ9"}}

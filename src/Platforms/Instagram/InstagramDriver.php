@@ -92,6 +92,9 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
     /** API error subcodes that mean "this container is gone or broken, create a new one". */
     protected const RESTART_ERROR_SUBCODES = [2207006, 2207008, 2207020, 2207053];
 
+    /** Creates of one container that may each drop newly refused accounts (api.instagram.drop_untaggable). */
+    protected const UNTAGGABLE_ROUNDS = 5;
+
     /**
      * 2207008 on media_publish is temporary: Meta asks to retry the same
      * container 1-2 times over 30 seconds to 2 minutes before creating a new one.
@@ -128,9 +131,10 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         2207027 => 'The Instagram media is not ready to publish yet.',
         2207028 => 'An Instagram carousel needs between 2 and 10 items.',
         2207032 => 'Instagram failed to create the media container.',
-        2207035 => 'Instagram refused the product or user tags.',
-        2207036 => 'Instagram refused the product or user tags.',
-        2207037 => 'Instagram refused the product or user tags.',
+        2207018 => 'Instagram cannot tag one of the accounts (a private profile or a wrong username).',
+        2207035 => 'Product tags on a video cannot have positions.',
+        2207036 => 'Product tags on a photo need positions.',
+        2207037 => 'Instagram could not add all the product tags (a wrong or deleted product, or one the account may not tag).',
         2207040 => 'The caption tags more than 20 accounts.',
         2207042 => "The account reached Instagram's publishing limit for the last 24 hours (see content_publishing_limit).",
         2207050 => 'Meta has temporarily restricted this Instagram account.',
@@ -140,6 +144,19 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         2207057 => 'The thumb_offset is invalid; it must fall within the video.',
         2207069 => 'Instagram is throttling this account.',
     ];
+
+    /**
+     * Accounts this publish no longer tags (lowercased), because Instagram
+     * refused them (2207018) and api.instagram.drop_untaggable is on. Set by
+     * publish() (empty) and resume() (from the state), written to every state
+     * again() hands back, filtered out of every container create.
+     *
+     * @var list<string>
+     */
+    private array $untaggable = [];
+
+    /** True while restart() runs publish(), which must keep the accounts dropped so far. */
+    private bool $restarting = false;
 
     public function platform(): Platform
     {
@@ -446,6 +463,10 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
 
     public function publish(PreparedPost $post): PublishOutcome
     {
+        if (! $this->restarting) {
+            $this->untaggable = [];
+        }
+
         $this->assertCredentials($post);
         $this->assertTokenFresh($post);
 
@@ -478,6 +499,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         $this->assertCredentials($post);
 
         $state = $this->normaliseState($post, $state);
+        $this->untaggable = $this->untaggableIn($state);
 
         // A wait longer than the queue can delay (over 900s) runs as several hops.
         $notBefore = (int) ($state['not_before'] ?? 0);
@@ -1159,7 +1181,13 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             return $this->again(['phase' => 'restart'] + $state, 0, false, PostProcessing::REASON_RETRYING);
         }
 
-        $outcome = $this->publish($post);
+        $this->restarting = true;
+
+        try {
+            $outcome = $this->publish($post);
+        } finally {
+            $this->restarting = false;
+        }
 
         if (! $outcome instanceof Pending) {
             return $outcome;
@@ -1392,16 +1420,42 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         ];
     }
 
-    /** POST {account}/media and return the container id. */
+    /**
+     * POST {account}/media and return the container id. The accounts dropped so
+     * far are left out; a 2207018 naming more of them drops those too and
+     * creates again (api.instagram.drop_untaggable). A refused create made no
+     * container, so nothing can be published twice.
+     */
     protected function createContainer(PreparedPost $post, array $params, string $what): string
     {
-        $response = $this->http($post)->post($this->edge($post, '/media'), $params);
+        return $this->createFromRound($post, $params, $what, 1);
+    }
 
-        if (! $this->ok($response)) {
-            throw $this->mapError($response, $post);
+    /**
+     * createContainer() from create number $round (the pooled carousel create
+     * counts as the first). A refusal that drops accounts is not logged: the
+     * post goes out without them, and issues() says so.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    private function createFromRound(PreparedPost $post, array $params, string $what, int $round): string
+    {
+        for (; ; $round++) {
+            $sent = $this->withoutUntaggable($params);
+            $response = $this->http($post)->post($this->edge($post, '/media'), $sent);
+
+            if ($this->ok($response)) {
+                return $this->requireId($response, $what);
+            }
+
+            $exception = $this->unloggedError($response, $post);
+
+            if ($round >= self::UNTAGGABLE_ROUNDS || ! $this->dropUntaggable($exception, $sent)) {
+                $this->reportError($response, $exception);
+
+                throw $exception;
+            }
         }
-
-        return $this->requireId($response, $what);
     }
 
     /**
@@ -1420,7 +1474,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         $requests = [];
 
         foreach ($items as $index => $item) {
-            $requests[$index] = $this->childParams($post, $item);
+            $requests[$index] = $this->withoutUntaggable($this->childParams($post, $item));
         }
 
         $url = $this->edge($post, '/media');
@@ -1454,6 +1508,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         }, max(1, (int) $this->apiConfig('carousel_concurrency', 5)));
 
         $ids = [];
+        $refused = [];
 
         foreach (array_keys($requests) as $index) {
             $response = $responses[$index] ?? null;
@@ -1465,10 +1520,31 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             }
 
             if (! $this->ok($response)) {
-                throw $this->mapError($response, $post)->addContext(['carousel_index' => $index]);
+                $exception = $this->unloggedError($response, $post)->addContext(['carousel_index' => $index]);
+                $named = $this->untaggableNamed($exception, $requests[$index]);
+
+                // Refused for accounts it tags: created again once every answer is read.
+                if ($named !== []) {
+                    $refused[$index] = $named;
+
+                    continue;
+                }
+
+                $this->reportError($response, $exception);
+
+                throw $exception;
             }
 
             $ids[$index] = $this->requireId($response, 'carousel item container');
+        }
+
+        // Several items may name the same account: drop them all before the first re-create.
+        foreach ($refused as $named) {
+            $this->untaggable = array_values(array_unique(array_merge($this->untaggable, $named)));
+        }
+
+        foreach (array_keys($refused) as $index) {
+            $ids[$index] = $this->createFromRound($post, $requests[$index], 'carousel item container', 2);
         }
 
         return $ids;
@@ -1779,6 +1855,10 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         $state = Pending::withoutReservedKeys($state);
         unset($state['not_before'], $state['wait_reason']);
 
+        if ($this->untaggable !== []) {
+            $state['untaggable'] = $this->untaggable;
+        }
+
         $max = $this->clampDelay(PHP_INT_MAX);
 
         if ($delay > $max) {
@@ -1826,13 +1906,310 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             'response' => is_array($state['publish_response'] ?? null) ? $state['publish_response'] : null,
         ], static fn ($value) => $value !== null);
 
+        $payload = array_filter($payload, static fn ($value) => $value !== null);
+        $issues = $this->publishIssues($payload['response'] ?? $base['response'] ?? null);
+
+        if ($issues !== []) {
+            $payload['issues'] = $issues;
+        }
+
         return $this->published(PostResult::success(
             Platform::Instagram,
             $mediaId,
             $url,
-            $base + array_filter($payload, static fn ($value) => $value !== null),
+            $base + $payload,
             PostResult::STATE_PUBLISHED,
         ));
+    }
+
+    /**
+     * What the post went out without (PostResult::issues()): the accounts
+     * dropped from its tags, and the parts media_publish reports it dropped
+     * even though the media published (config_issue: USER_TAGGING_FAILURE,
+     * CAPTION_NOT_ATTACHED; caption_add_on_attachment_status: a poll or prompt).
+     *
+     * @return list<array<string, mixed>>
+     */
+    protected function publishIssues(mixed $response): array
+    {
+        $issues = [];
+
+        if ($this->untaggable !== []) {
+            $issues[] = [
+                'code' => PostResult::ISSUE_ACCOUNTS_REMOVED,
+                'accounts' => $this->untaggable,
+                'message' => 'Published without '.$this->handles($this->untaggable).', which Instagram cannot tag (a private profile or a wrong username).',
+            ];
+        }
+
+        if (! is_array($response)) {
+            return $issues;
+        }
+
+        foreach ($this->stringValues($response['config_issue'] ?? null) as $value) {
+            $issues[] = match (strtoupper($value)) {
+                'USER_TAGGING_FAILURE' => ['code' => PostResult::ISSUE_USER_TAGS_DROPPED, 'platform_code' => $value, 'message' => 'Instagram published the post without its user tags.'],
+                'CAPTION_NOT_ATTACHED' => ['code' => PostResult::ISSUE_CAPTION_DROPPED, 'platform_code' => $value, 'message' => 'Instagram published the post without its caption.'],
+                default => ['code' => PostResult::ISSUE_PARTIAL, 'platform_code' => $value, 'message' => "Instagram published the post but reported {$value}."],
+            };
+        }
+
+        foreach ($this->stringValues($response['caption_add_on_attachment_status'] ?? null) as $value) {
+            if (! str_contains(strtoupper($value), 'FAIL')) {
+                continue;
+            }
+
+            $part = match (strtoupper($value)) {
+                'POLL_CREATION_FAILURE' => 'its poll',
+                'PROMPT_CREATION_FAILURE' => 'its prompt',
+                default => 'its caption add-on',
+            };
+
+            $issues[] = ['code' => PostResult::ISSUE_ADD_ON_DROPPED, 'platform_code' => $value, 'message' => "Instagram published the post without {$part}."];
+        }
+
+        return $issues;
+    }
+
+    /**
+     * A string, or the strings of a list, trimmed and non-empty.
+     *
+     * @return list<string>
+     */
+    private function stringValues(mixed $value): array
+    {
+        $values = is_array($value) ? $value : [$value];
+
+        return array_values(array_filter(
+            array_map(static fn ($item) => is_string($item) ? trim($item) : '', $values),
+            static fn (string $item) => $item !== '',
+        ));
+    }
+
+    // --- Accounts Instagram cannot tag (2207018) ------------------------------------
+
+    /**
+     * 2207018: an account in collaborators or user_tags is private, or the
+     * username does not exist (Meta does not say which). The accounts Meta
+     * names go in the context ('untaggable'); nothing was created.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    protected function untaggableException(string $message, array $context): PermanentException
+    {
+        $userMessage = is_string($context['error_user_msg'] ?? null) ? $context['error_user_msg'] : $message;
+        $accounts = $this->untaggableAccounts($userMessage);
+
+        $text = $accounts === []
+            ? self::SUBCODE_MESSAGES[2207018]
+            : 'Instagram cannot tag '.$this->handles($accounts).' (a private profile or a wrong username).';
+
+        return new PermanentException($text, Platform::Instagram, FailureReason::InvalidContent, $context + ['untaggable' => $accounts]);
+    }
+
+    /**
+     * The usernames in "The following user(s) cannot be accessed: a, b".
+     *
+     * @return list<string>
+     */
+    protected function untaggableAccounts(string $text): array
+    {
+        // The list runs to the end of its line, a parenthesis, or its sentence (a username never ends with a period).
+        if (! preg_match('/cannot be accessed\s*:\s*([^\r\n(]+)/i', $text, $match)) {
+            return [];
+        }
+
+        $accounts = [];
+
+        foreach (preg_split('/[\s,;]+/', trim($match[1])) ?: [] as $token) {
+            $end = (bool) preg_match('/[.!?][^A-Za-z0-9_]*$/', $token);
+            $name = strtolower((string) preg_replace('/^[^A-Za-z0-9._]+|[^A-Za-z0-9_]+$/', '', $token));
+
+            if (! in_array($name, ['and', 'or'], true) && preg_match('/^[a-z0-9._]{1,30}$/', $name)) {
+                $accounts[$name] = $name;
+            }
+
+            if ($end) {
+                break;
+            }
+        }
+
+        return array_values($accounts);
+    }
+
+    /**
+     * After a refused create: drop the accounts Meta named that the request
+     * tagged and were not dropped yet, when api.instagram.drop_untaggable is
+     * on. False (the refusal stands) when there is nothing new to drop.
+     *
+     * @param  array<string, mixed>  $sent
+     */
+    protected function dropUntaggable(SocialPosterException $e, array $sent): bool
+    {
+        $new = array_values(array_diff($this->untaggableNamed($e, $sent), $this->untaggable));
+
+        if ($new === []) {
+            return false;
+        }
+
+        $this->untaggable = array_values(array_unique(array_merge($this->untaggable, $new)));
+
+        return true;
+    }
+
+    /**
+     * The accounts a 2207018 names that the request tags (lowercased), when
+     * api.instagram.drop_untaggable is on; empty otherwise.
+     *
+     * @param  array<string, mixed>  $sent
+     * @return list<string>
+     */
+    protected function untaggableNamed(SocialPosterException $e, array $sent): array
+    {
+        if (! $e instanceof PermanentException || ! (bool) $this->apiConfig('drop_untaggable', false)) {
+            return [];
+        }
+
+        $named = $e->context['untaggable'] ?? null;
+
+        if (! is_array($named) || $named === []) {
+            return [];
+        }
+
+        $tagged = $this->taggedAccounts($sent);
+        $names = [];
+
+        foreach ($named as $name) {
+            $name = is_string($name) ? $this->normaliseUsername($name) : '';
+
+            if ($name !== '' && in_array($name, $tagged, true)) {
+                $names[] = $name;
+            }
+        }
+
+        return array_values(array_unique($names));
+    }
+
+    /**
+     * The params without the dropped accounts, in collaborators and user_tags
+     * (lists, or JSON strings of them). A key left empty is removed.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    protected function withoutUntaggable(array $params): array
+    {
+        if ($this->untaggable === []) {
+            return $params;
+        }
+
+        foreach (['collaborators', 'user_tags'] as $key) {
+            if (! array_key_exists($key, $params)) {
+                continue;
+            }
+
+            [$list, $json] = $this->listParam($params[$key]);
+
+            if ($list === null) {
+                continue;
+            }
+
+            $kept = array_values(array_filter($list, fn ($entry) => ! in_array($this->taggedName($entry), $this->untaggable, true)));
+
+            if ($kept === []) {
+                unset($params[$key]);
+            } else {
+                $params[$key] = $json ? json_encode($kept, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : $kept;
+            }
+        }
+
+        return $params;
+    }
+
+    /**
+     * The lowercased usernames a create tags (collaborators and user_tags).
+     *
+     * @param  array<string, mixed>  $params
+     * @return list<string>
+     */
+    private function taggedAccounts(array $params): array
+    {
+        $names = [];
+
+        foreach (['collaborators', 'user_tags'] as $key) {
+            [$list] = $this->listParam($params[$key] ?? null);
+
+            foreach ($list ?? [] as $entry) {
+                if (($name = $this->taggedName($entry)) !== '') {
+                    $names[] = $name;
+                }
+            }
+        }
+
+        return array_values(array_unique($names));
+    }
+
+    /**
+     * A list param as an array, and whether it came as a JSON string; null
+     * when it is neither.
+     *
+     * @return array{0: ?array<int|string, mixed>, 1: bool}
+     */
+    private function listParam(mixed $value): array
+    {
+        if (is_array($value)) {
+            return [$value, false];
+        }
+
+        if (is_string($value)) {
+            $decoded = json_decode($value, true);
+
+            return is_array($decoded) ? [$decoded, true] : [null, false];
+        }
+
+        return [null, false];
+    }
+
+    /** The lowercased username of a collaborator ("name") or a user tag (["username" => "name"]). */
+    private function taggedName(mixed $entry): string
+    {
+        $name = is_array($entry) ? ($entry['username'] ?? null) : $entry;
+
+        return is_string($name) ? $this->normaliseUsername($name) : '';
+    }
+
+    private function normaliseUsername(string $name): string
+    {
+        return strtolower(ltrim(trim($name), '@'));
+    }
+
+    /**
+     * The accounts as "@a, @b".
+     *
+     * @param  list<string>  $accounts
+     */
+    private function handles(array $accounts): string
+    {
+        return implode(', ', array_map(static fn (string $name) => '@'.$name, $accounts));
+    }
+
+    /**
+     * The accounts dropped so far, from a state.
+     *
+     * @param  array<string, mixed>  $state
+     * @return list<string>
+     */
+    private function untaggableIn(array $state): array
+    {
+        $accounts = $state['untaggable'] ?? [];
+
+        if (! is_array($accounts)) {
+            return [];
+        }
+
+        $names = array_map(fn ($name) => is_string($name) ? $this->normaliseUsername($name) : '', $accounts);
+
+        return array_values(array_unique(array_filter($names, static fn (string $name) => $name !== '')));
     }
 
     protected function graphUrl(PreparedPost $post, string $path): string
@@ -2118,6 +2495,10 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
      */
     protected function classifySubcode(int $subcode, string $message, array $context): TemporaryException|PermanentException|null
     {
+        if ($subcode === 2207018) {
+            return $this->untaggableException($message, $context);
+        }
+
         $known = self::SUBCODE_MESSAGES[$subcode] ?? null;
         $text = $known !== null && $message !== '' && $message !== $known ? "{$known} ({$message})" : ($known ?? $message);
         $platform = Platform::Instagram;

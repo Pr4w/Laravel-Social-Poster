@@ -36,7 +36,7 @@ The driver always publishes immediately. There is no draft or scheduled mode, an
 |---|---|
 | `platformPostId` | The Instagram media id returned by `media_publish` (`null` only for a recovered post that could not be found; see [Duplicate safety](#duplicate-safety)) |
 | `url` | The media's `permalink`, read after the publish. `null` when that read fails: the post is live either way |
-| `payload` | `container_id`, `media_type` (`IMAGE`, `REELS`, `STORIES` or `CAROUSEL`), `children` (carousel child container ids), `restarts` (when containers were re-created), `response` (the raw `media_publish` answer), `recovered = true` after a recovery |
+| `payload` | `container_id`, `media_type` (`IMAGE`, `REELS`, `STORIES` or `CAROUSEL`), `children` (carousel child container ids), `restarts` (when containers were re-created), `response` (the raw `media_publish` answer), `recovered = true` after a recovery, `issues` (what the post went out without, read with `PostResult::issues()`) |
 
 ### Photo
 
@@ -477,7 +477,8 @@ the `error` object. Checks run in this order:
 | 2207042 | Daily publishing limit | Permanent, `daily_limit`, `retry_after_hint`, `retry_at` | `RateLimited` |
 | 2207052 | Media could not be fetched from its URL | Permanent | `MediaRejected` |
 | 2207004, 2207005, 2207009, 2207023, 2207026, 2207028 | Image over 8 MB, image format, aspect ratio, media type, video format, carousel size | Permanent | `MediaRejected` |
-| 2207010, 2207035, 2207036, 2207037, 2207040, 2207057 | Caption length or tag counts, product or user tags, more than 20 tagged accounts, `thumb_offset` | Permanent | `InvalidContent` |
+| 2207018 (code 110) | An account in `collaborators` or `user_tags` is private or does not exist. The accounts Meta names are in `untaggable`. With `drop_untaggable` the container is created again without them (see [Accounts that cannot be tagged](#accounts-that-cannot-be-tagged)) | Permanent | `InvalidContent` |
+| 2207010, 2207035, 2207036, 2207037, 2207040, 2207057 | Caption length or tag counts, product tags, more than 20 tagged accounts, `thumb_offset` | Permanent | `InvalidContent` |
 | 2207050 | Account temporarily restricted | Permanent | `AccountRestricted` |
 | 2207051 | Blocked as possible spam (comes with code 4) | Permanent, `spam_block = true` | `AccountRestricted` |
 | 2207069 | Throttled | Temporary, 90 s | `RateLimited` |
@@ -511,11 +512,34 @@ status in the message.
 A `TemporaryException` is retried by the job (`social.tries`, 5, with `social.backoff`, or the wait the
 exception carries).
 
+### Accounts that cannot be tagged
+
+A private or missing account in `collaborators` or `user_tags` makes Meta refuse the container create
+with code 110, subcode 2207018. Meta does not say which of the two. Its `error_user_msg` names the
+accounts: "The following user(s) cannot be accessed: a, b". Nothing is created, so nothing can be
+published twice.
+
+- **Default:** `PermanentException(InvalidContent)`, category `user_fix`, with the accounts in the
+  context (`untaggable`).
+- **`drop_untaggable = true`:** the named accounts that the request tags are taken out of the
+  collaborators and the user tags, and the create is sent again, up to 5 creates per container.
+  - The accounts are kept in the state (`untaggable`). Every later create of the publish leaves them
+    out: carousel items, the parent, a re-created container.
+  - A refusal that drops accounts is not logged. Only one that stands is.
+  - A restart of the whole publish by the job (`restart = true`) starts with nothing dropped: its
+    first create is refused again, then the accounts are dropped again.
+  - The result lists them in `PostResult::issues()` (`accounts_removed`).
+  - A refusal that names no account, or only accounts the request does not tag, still fails the
+    post.
+- **Checking first:** `business_discovery` cannot be used to check an account in advance. It only
+  finds professional accounts, answers "Cannot find User" (110 / 2207013) for a private account and a
+  missing one alike, and needs Facebook Login.
+
 ### What `media_publish` answers lead to
 
 | Answer | What the driver does |
 |---|---|
-| 2xx with an id | `Published`. The permalink is read afterwards (best effort: `url` is `null` if that read fails) |
+| 2xx with an id | `Published`. The permalink is read afterwards (best effort: `url` is `null` if that read fails). A `config_issue` (`USER_TAGGING_FAILURE`, `CAPTION_NOT_ATTACHED`) or a failed `caption_add_on_attachment_status` is listed in `PostResult::issues()`: the media published without that part. A post found by lookup after a lost answer cannot report it |
 | 2xx without an id | The post is live: it is looked up (payload `recovered = true`, with Meta's answer kept in `payload['response']`) instead of failing |
 | 2207027 (not ready) | Not-ready rounds (see [Async behaviour](#async-behaviour)) |
 | 2207008 | `media_publish` is retried on the same container up to twice, 60 s apart (state key `builder_retries`), as Meta advises; then handled as the next row |
@@ -636,6 +660,7 @@ What this means for your code:
 | `pool_children` | `true` | `false` creates children one by one (also the case when `social.authorizers.instagram` is set) |
 | `carousel_video_media_type` | `REELS` | `media_type` of carousel video children |
 | `check_quota` | `false` | Read `content_publishing_limit` before creating containers |
+| `drop_untaggable` | `false` | Publish without the accounts Instagram cannot tag (2207018) instead of failing |
 | `daily_limit_retry_after` | `86400` | `retry_after_hint` / `retry_at` of the daily limit (at least 60) |
 | `image_max_bytes` | `8388608` | Feed, carousel and story images |
 | `reel_max_bytes` | `314572800` | Reels and carousel videos |

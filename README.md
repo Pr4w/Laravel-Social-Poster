@@ -247,8 +247,18 @@ A `PostResult` (`SocialPoster\ValueObjects\PostResult`) carries:
 | `metadata` | Your `withMetadata()` data |
 | `error` | The `SocialPosterException` of a failed result |
 
-Helpers: `isPublished()`, `isScheduled()`, `isDraft()`, `isProcessing()`, `withMetadata()`,
-`toArray()` and `PostResult::fromArray()`.
+Helpers: `isPublished()`, `isScheduled()`, `isDraft()`, `isProcessing()`, `issues()`,
+`hasIssues()`, `withMetadata()`, `toArray()` and `PostResult::fromArray()`.
+
+`issues()` lists what a live post went out without. Each entry has a `code` (`PostResult::ISSUE_*`)
+and an English `message`:
+
+- `accounts_removed`, with `accounts`: accounts Instagram cannot tag, taken out of the collaborators
+  and user tags (see [Instagram accounts that cannot be tagged](#instagram-accounts-that-cannot-be-tagged)).
+- `user_tags_dropped`, `caption_dropped`, `add_on_dropped`, with `platform_code`: Instagram
+  published without them. These are `media_publish`'s `config_issue` and
+  `caption_add_on_attachment_status`.
+- `partial`: another `config_issue` value.
 
 Check `state` before acting on a result: a scheduled post, a TikTok inbox draft or a video still
 processing is a success too. On TikTok only a direct `PUBLIC_TO_EVERYONE` post whose public id
@@ -950,6 +960,20 @@ use SocialPoster\Platforms\Instagram\InstagramOptions;
 
 ->withOptions(new InstagramOptions(extra: ['location_id' => '123456789']))
 ```
+
+### Instagram accounts that cannot be tagged
+
+Instagram refuses the container when an account in `collaborators` or `user_tags` is private or
+does not exist (subcode 2207018). It cannot tell which of the two. Nothing is published. User tags
+go through `extra` on a photo, reel or story, and through `Media::$meta['instagram']` on a carousel
+item.
+
+- **By default** the post fails with `FailureReason::InvalidContent` (category `user_fix`). The
+  accounts Meta names are in the exception's context, `untaggable`.
+- **With `api.instagram.drop_untaggable = true`** the post goes out without those accounts. They are
+  taken out of the collaborators and the user tags, the container is created again, and
+  `PostResult::issues()` lists them (`accounts_removed`). An account Meta names that the request
+  does not tag, or a refusal that names no account, still fails the post.
 
 ## Testing your application
 

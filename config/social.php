@@ -325,6 +325,11 @@ return [
             'carousel_video_media_type' => 'REELS',
             // Check content_publishing_limit before creating containers.
             'check_quota' => false,
+            // An account Instagram cannot tag (private, or a wrong username:
+            // 2207018) fails the post. True: publish without the accounts Meta
+            // names, removed from the collaborators and user tags, and list
+            // them in PostResult::issues().
+            'drop_untaggable' => false,
             // retry_after_hint / retry_at for the daily publishing limit.
             'daily_limit_retry_after' => 86400,
             // Size limits: image 8MB, Reel and carousel video 300MB, story video 100MB, Reel cover 8MB.

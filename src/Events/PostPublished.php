@@ -7,7 +7,9 @@ use SocialPoster\ValueObjects\PostResult;
 /**
  * The post exists on the platform. Check $result->state before acting on it: a
  * scheduled, draft (TikTok inbox), private or still-processing post also lands
- * here (PostResult::isScheduled(), isDraft(), isProcessing()).
+ * here (PostResult::isScheduled(), isDraft(), isProcessing()). A live post
+ * that went out without some of what was sent (accounts it could not tag, its
+ * user tags, its caption) lists it in $result->issues().
  *
  * Listeners may run more than once for the same post (a replay after a worker
  * crash, or a reconcile), so make them idempotent, ideally keyed on

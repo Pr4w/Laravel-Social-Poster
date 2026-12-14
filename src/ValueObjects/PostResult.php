@@ -40,6 +40,17 @@ final class PostResult implements Arrayable, JsonSerializable
 
     public const STATE_PROCESSING = 'processing';
 
+    /** issues() codes: what a live post went out without. */
+    public const ISSUE_ACCOUNTS_REMOVED = 'accounts_removed';
+
+    public const ISSUE_USER_TAGS_DROPPED = 'user_tags_dropped';
+
+    public const ISSUE_CAPTION_DROPPED = 'caption_dropped';
+
+    public const ISSUE_ADD_ON_DROPPED = 'add_on_dropped';
+
+    public const ISSUE_PARTIAL = 'partial';
+
     /**
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>  $metadata
@@ -79,6 +90,37 @@ final class PostResult implements Arrayable, JsonSerializable
     public function isPublished(): bool
     {
         return $this->success && ($this->state === null || $this->state === self::STATE_PUBLISHED);
+    }
+
+    /**
+     * What the post went out without, from payload['issues']. Each entry has a
+     * 'code' (an ISSUE_* constant) and an English 'message'; some add
+     * 'accounts' (the usernames removed) or 'platform_code' (the platform's own
+     * value). Empty when the post went out as sent.
+     *
+     * - accounts_removed: accounts the platform cannot tag were taken out of
+     *   the collaborators and user tags (Instagram, api.instagram.drop_untaggable);
+     * - user_tags_dropped, caption_dropped, add_on_dropped: the platform
+     *   published without them (Instagram media_publish config_issue and
+     *   caption_add_on_attachment_status);
+     * - partial: another part the platform reports it dropped.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function issues(): array
+    {
+        $issues = $this->payload['issues'] ?? [];
+
+        if (! is_array($issues)) {
+            return [];
+        }
+
+        return array_values(array_filter($issues, static fn ($issue) => is_array($issue) && is_string($issue['code'] ?? null)));
+    }
+
+    public function hasIssues(): bool
+    {
+        return $this->issues() !== [];
     }
 
     /** Accepted for a later publish time; not live yet. */
