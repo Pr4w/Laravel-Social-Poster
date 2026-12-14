@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.7.2] - 2026-12-14
+
+### Changed
+
+- Instagram: story videos go up to 3840 px wide too (was 1920). A 2160x3840 story was published live.
+
 ## [1.7.1] - 2026-12-14
 
 ### Changed
@@ -649,6 +655,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.7.2]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.5.0...v1.6.0

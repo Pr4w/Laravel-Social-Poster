@@ -328,9 +328,9 @@ Validation errors land under `caption`, `comment`, `media.N` and `options.*`.
 | Aspect ratio | 0.1 to 10 (width / height) | 0.01 to 10 |
 | Frame rate | n/a | `min_video_frame_rate` = 23 to `max_video_frame_rate` = 60 fps, with 0.5 fps of tolerance (23.976 and 59.94 pass) |
 
-- Meta documents H.264 or HEVC and 1920 px at most. H.264, HEVC, VP9 and AV1 videos, and a 2160x3840
-  H.264 video, were published live in December 2026: the codec is not checked and the width goes up to
-  3840 px. A 3840x2160 video has not been tried.
+- Meta documents H.264 or HEVC and 1920 px at most. H.264, HEVC, VP9 and AV1 videos, and 2160x3840 and
+  3840x2160 H.264 videos, were published live in December 2026: the codec is not checked and the width
+  goes up to 3840 px.
 - Extensions are always checked. Size, duration, dimensions, aspect ratio and frame rate are
   checked only when metadata is known: from the bound `MediaInspector` (ffprobe by default) or from
   the `meta` array given to `Media::image()` / `Media::video()`. Width and height are the display

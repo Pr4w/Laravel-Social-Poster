@@ -281,7 +281,7 @@ carousel children; on a single photo or reel, use `extra`.
 | Max size | 8 MB | 8 MB | 300 MB | 100 MB | `image_max_bytes`, `reel_max_bytes`, `story_video_max_bytes` |
 | Aspect ratio | 0.8 (4:5) to 1.91 | not checked | 0.01 to 10 | 0.1 to 10 | fixed |
 | Duration | | | 3 to 900 s | 3 to 60 s | fixed |
-| Max width | | | 3840 px | 1920 px | fixed |
+| Max width | | | 3840 px | 3840 px | fixed |
 | Frame rate | | | 23 to 60 fps | 23 to 60 fps | `min_video_frame_rate`, `max_video_frame_rate` |
 | Reel cover | | | JPEG, 8 MB | | `cover_max_bytes` |
 
@@ -290,8 +290,7 @@ carousel children; on a single photo or reel, use `extra`.
   `carousel_max` once your accounts take more.
 - Frame rates get half a frame of tolerance: with the defaults, 22.5 to 60.5 fps passes.
 - Meta documents 1920 px at most for videos. 4K Reels (2160x3840 and 3840x2160, H.264 or HEVC, 30 or 60 fps)
-  were published live in December 2026, so reels and carousel videos go up to 3840 px. Stories keep 1920 px:
-  no 4K story has been tried.
+  and a 2160x3840 story were published live in December 2026, so every video goes up to 3840 px.
 - The format is read from the file extension in the URL path. A URL without one (`.../image?id=1`) fails
   validation (`media.N`).
 - The size, ratio, duration, width and frame-rate checks need metadata: from the bound `MediaInspector`
@@ -798,7 +797,7 @@ Related global keys: `social.http_timeout` (60), `social.publish_timeout` (120),
 - The comment step requires `account_id`. A 1.0 caller of `comment()` without `account_id` now gets
   `Misconfigured`.
 - Fixed limits: the 2,200-character caption, 1,000-character alt text, aspect ratios, video durations and
-  the video widths (3840 px, 1920 px for stories) are not configurable.
+  the 3840 px video width are not configurable.
 - The reel cover taken from the video's thumbnail is size-checked only when its size is known (the
   inspector, or `Media` meta); an unknown size is sent as is.
 - Carousel children created in a pool use the plain bearer token; with `social.authorizers.instagram` set they
