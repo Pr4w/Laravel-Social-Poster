@@ -509,74 +509,86 @@ class PostBuilder
         }
 
         $image = $this->taggableCheckImage($platform, $image);
-        [$tags] = TaggableCheck::split($userTags);
-        [$collabs] = TaggableCheck::split($collaborators);
-        $invalid = array_values(array_unique(array_merge(TaggableCheck::split($userTags)[1], TaggableCheck::split($collaborators)[1])));
+        [$tags, $invalidTags] = TaggableCheck::split($userTags);
+        [$collabs, $invalidCollabs] = TaggableCheck::split($collaborators);
+        $refusedTags = array_fill_keys($invalidTags, false);
+        $refusedCollabs = array_fill_keys($invalidCollabs, false);
 
         if ($tags === [] && $collabs === []) {
-            return new TaggableCheck($platform, untaggable: $invalid);
+            return TaggableCheck::fromRoles($platform, $refusedTags, $refusedCollabs);
         }
-
-        $names = array_values(array_unique(array_merge($tags, $collabs)));
 
         try {
             $dispatched = $this->credentialsFor($platform, true);
             $check = $this->checkWith($driver, $platform, $dispatched, $image, $tags, $collabs);
+            $tagAnswers = $this->roleAnswers($check, $check->userTags, $tags);
+            $collabAnswers = $this->roleAnswers($check, $check->collaborators, $collabs);
+            $containers = $check->containers;
+            $error = $check->error;
 
-            // A token the resolver may refresh: once more, for the accounts left.
-            if ($check->unknown !== [] && $check->error instanceof TemporaryException && ! empty($check->error->context['reresolve'])) {
+            // A token the resolver may refresh: once more, for the answers left.
+            if (! $check->conclusive && $error instanceof TemporaryException && ! empty($error->context['reresolve'])) {
+                $openTags = array_values(array_filter($tags, static fn (string $name) => ($tagAnswers[$name] ?? null) === null));
+                $openCollabs = array_values(array_filter($collabs, static fn (string $name) => ($collabAnswers[$name] ?? null) === null));
+
                 try {
-                    $again = $this->checkWith(
-                        $driver,
-                        $platform,
-                        $dispatched,
-                        $image,
-                        array_values(array_intersect($tags, $check->unknown)),
-                        array_values(array_intersect($collabs, $check->unknown)),
-                    );
+                    $again = $this->checkWith($driver, $platform, $dispatched, $image, $openTags, $openCollabs);
+                    $containers += $again->containers;
+                    $error = $again->error;
+
+                    foreach ($this->roleAnswers($again, $again->userTags, $openTags) as $name => $answer) {
+                        $tagAnswers[$name] = $answer ?? $tagAnswers[$name] ?? null;
+                    }
+
+                    foreach ($this->roleAnswers($again, $again->collaborators, $openCollabs) as $name => $answer) {
+                        $collabAnswers[$name] = $answer ?? $collabAnswers[$name] ?? null;
+                    }
                 } catch (Throwable $e) {
-                    // The accounts the first run settled stay settled.
-                    $failure = $this->asPackageException($e, $platform, 'account check failed');
-                    $again = new TaggableCheck($platform, unknown: $check->unknown, reason: $failure->reason, message: $failure->getMessage(), error: $failure);
+                    // The answers the first run settled stay settled.
+                    $error = $this->asPackageException($e, $platform, 'account check failed');
                 }
 
-                $error = $again->error instanceof TemporaryException && ! empty($again->error->context['reresolve'])
-                    ? $this->rejected($again->error, $platform)
-                    : $again->error;
-
-                $check = new TaggableCheck(
-                    $platform,
-                    array_values(array_unique(array_merge($check->taggable, $again->taggable))),
-                    array_values(array_unique(array_merge($check->untaggable, $again->untaggable))),
-                    $again->unknown,
-                    $again->unknown === [] ? null : $error?->reason,
-                    $again->unknown === [] ? null : $error?->getMessage(),
-                    $check->containers + $again->containers,
-                    $again->unknown === [] ? null : $error,
-                );
+                if ($error instanceof TemporaryException && ! empty($error->context['reresolve'])) {
+                    $error = $this->rejected($error, $platform);
+                }
             }
         } catch (Throwable $e) {
-            $error = $this->asPackageException($e, $platform, 'account check failed');
-
-            return new TaggableCheck($platform, untaggable: $invalid, unknown: $names, reason: $error->reason, message: $error->getMessage(), error: $error);
+            return TaggableCheck::fromRoles(
+                $platform,
+                array_fill_keys($tags, null) + $refusedTags,
+                array_fill_keys($collabs, null) + $refusedCollabs,
+                0,
+                $this->asPackageException($e, $platform, 'account check failed'),
+            );
         } finally {
             $this->cleanupMedia([]);
         }
 
-        if ($invalid === []) {
-            return $check;
+        return TaggableCheck::fromRoles($platform, $tagAnswers + $refusedTags, $collabAnswers + $refusedCollabs, $containers, $error);
+    }
+
+    /**
+     * A check's answers for one role's accounts: its per-role map, else (a
+     * driver returning only the lists, as in 1.6.0) its lists over both roles.
+     *
+     * @param  array<array-key, ?bool>  $map
+     * @param  list<string>  $names
+     * @return array<array-key, ?bool>
+     */
+    protected function roleAnswers(TaggableCheck $check, array $map, array $names): array
+    {
+        $answers = [];
+
+        foreach ($names as $name) {
+            $answers[$name] = match (true) {
+                array_key_exists($name, $map) => $map[$name],
+                in_array($name, $check->untaggable, true) => false,
+                in_array($name, $check->taggable, true) => true,
+                default => null,
+            };
         }
 
-        return new TaggableCheck(
-            $platform,
-            $check->taggable,
-            array_values(array_unique(array_merge($invalid, $check->untaggable))),
-            $check->unknown,
-            $check->reason,
-            $check->message,
-            $check->containers,
-            $check->error,
-        );
+        return $answers;
     }
 
     /**

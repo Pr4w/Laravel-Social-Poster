@@ -23,11 +23,15 @@ use SocialPoster\Contracts\MediaGateway;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Exceptions\PermanentException;
+use SocialPoster\Exceptions\TemporaryException;
 use SocialPoster\Facades\SocialPoster;
+use SocialPoster\Gateways\LocalMediaGateway;
+use SocialPoster\Platforms\Instagram\InstagramDriver;
 use SocialPoster\Platforms\Instagram\InstagramOptions;
 use SocialPoster\SocialManager;
 use SocialPoster\ValueObjects\Credentials;
 use SocialPoster\ValueObjects\Media;
+use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\TaggableCheck;
 
 use function SocialPoster\Tests\Fixtures\Instagram\igCreds;
@@ -342,24 +346,43 @@ it('leaves the dropped accounts of a publish on the same driver untouched', func
 
 // --- TaggableCheck and the fake --------------------------------------------------------------
 
-it('answers per account and serialises', function () {
-    $check = new TaggableCheck(Platform::Instagram, ['ok'], ['bad'], ['later'], FailureReason::RateLimited, 'Throttled', 1);
+it('answers per account and per role, and serialises', function () {
+    $check = TaggableCheck::fromRoles(
+        Platform::Instagram,
+        ['ok' => true, 'bad' => false, 'later' => null, 'both' => true],
+        ['both' => false, 'partner' => true],
+        1,
+        new TemporaryException('Throttled', Platform::Instagram, FailureReason::RateLimited),
+    );
 
     expect($check->isTaggable('@OK'))->toBeTrue()
         ->and($check->isTaggable('bad'))->toBeFalse()
         ->and($check->isTaggable('later'))->toBeNull()
         ->and($check->isTaggable('stranger'))->toBeNull()
+        ->and($check->isTaggable('both'))->toBeFalse()
+        ->and($check->asUserTag('both'))->toBeTrue()
+        ->and($check->asCollaborator('both'))->toBeFalse()
+        ->and($check->asCollaborator('ok'))->toBeNull()
         ->and($check->conclusive)->toBeFalse()
         ->and(json_decode((string) json_encode($check), true))->toBe([
             'platform' => 'instagram',
             'conclusive' => false,
-            'taggable' => ['ok'],
-            'untaggable' => ['bad'],
+            'taggable' => ['ok', 'partner'],
+            'untaggable' => ['bad', 'both'],
             'unknown' => ['later'],
+            'user_tags' => ['ok' => true, 'bad' => false, 'later' => null, 'both' => true],
+            'collaborators' => ['both' => false, 'partner' => true],
             'reason' => 'rate_limited',
             'message' => 'Throttled',
             'containers' => 1,
         ]);
+
+    // Settled: the error is dropped.
+    $settled = TaggableCheck::fromRoles(Platform::Instagram, ['ok' => true], [], 1, new TemporaryException('x', Platform::Instagram, FailureReason::ServerError));
+
+    expect($settled->conclusive)->toBeTrue()
+        ->and($settled->reason)->toBeNull()
+        ->and($settled->error)->toBeNull();
 });
 
 it('is faked without a call: taggable unless refused', function () {
@@ -563,4 +586,245 @@ it('ignores an account Meta names that the request does not contain', function (
     expect($check->untaggable)->toBe(['bad'])
         ->and($check->taggable)->toBe(['ok'])
         ->and($check->isTaggable('stranger'))->toBeNull();
+});
+
+// --- 2207066: cannot be tagged on this media -------------------------------------------------
+
+/** A 2207066 refusal for this account, as Meta words it. */
+function notOnMedia(?string $account): Closure
+{
+    return igRes(['error' => [
+        'message' => 'User not visible',
+        'type' => 'OAuthException',
+        'code' => 210,
+        'error_subcode' => 2207066,
+        'is_transient' => false,
+        'error_user_msg' => $account === null ? 'This user cannot be tagged.' : "The user {$account} cannot be tagged on this media.",
+        'error_user_title' => 'Cannot Tag User on Media',
+    ]], 400);
+}
+
+/**
+ * Answers like Meta did live: collaborators first (private or missing ones
+ * named together, then one that cannot collaborate), then user tags, then
+ * the container.
+ *
+ * @param  list<string>  $missing  private or nonexistent
+ * @param  list<string>  $noCollab  taggable, but not as a collaborator
+ */
+function likeMeta(array $missing, array $noCollab): Closure
+{
+    $count = 0;
+
+    return static function (Request $request) use ($missing, $noCollab, &$count) {
+        $data = $request->data();
+        $collabs = (array) ($data['collaborators'] ?? []);
+        $tags = array_column((array) ($data['user_tags'] ?? []), 'username');
+
+        if (($named = array_values(array_intersect($collabs, $missing))) !== []) {
+            return refused(...$named)();
+        }
+
+        if (($named = array_values(array_intersect($collabs, $noCollab))) !== []) {
+            return notOnMedia($named[0])();
+        }
+
+        if (($named = array_values(array_intersect($tags, $missing))) !== []) {
+            return refused(...$named)();
+        }
+
+        return Http::response(['id' => 'check-'.(++$count)]);
+    };
+}
+
+it('settles an account taggable as a user tag but refused as a collaborator', function () {
+    igFake([IG_MEDIA => likeMeta([], ['public.person'])]);
+
+    $check = check(['public.person'], ['public.person']);
+    $creates = igSent(IG_MEDIA);
+
+    expect($check->asUserTag('public.person'))->toBeTrue()
+        ->and($check->asCollaborator('public.person'))->toBeFalse()
+        ->and($check->untaggable)->toBe(['public.person'])
+        ->and($check->conclusive)->toBeTrue()
+        ->and($check->reason)->toBeNull()
+        ->and($check->containers)->toBe(1)
+        ->and($creates)->toHaveCount(2)
+        ->and($creates[1]->data())->not->toHaveKey('collaborators')
+        ->and(sent($creates[1]))->toBe(['public.person']);
+});
+
+it('settles every account of the live mixed request', function () {
+    igFake([IG_MEDIA => likeMeta(['private.account', 'missing.one'], ['public.person'])]);
+
+    $check = check(['instagram', 'private.account', 'public.person'], ['missing.one', 'public.person']);
+
+    expect($check->conclusive)->toBeTrue()
+        ->and($check->taggable)->toBe(['instagram'])
+        ->and($check->untaggable)->toBe(['private.account', 'public.person', 'missing.one'])
+        ->and($check->userTags)->toBe(['instagram' => true, 'private.account' => false, 'public.person' => true])
+        ->and($check->collaborators)->toBe(['missing.one' => false, 'public.person' => false])
+        ->and($check->containers)->toBe(1)
+        ->and(igSent(IG_MEDIA))->toHaveCount(4);
+});
+
+it('checks each account in each role when a 2207066 names nobody', function () {
+    igFake([IG_MEDIA => static function (Request $request) {
+        $collabs = (array) ($request->data()['collaborators'] ?? []);
+
+        return in_array('solo', $collabs, true) ? notOnMedia(null)() : Http::response(['id' => 'c1']);
+    }]);
+
+    $check = check(['tagged'], ['solo', 'partner']);
+
+    expect($check->asCollaborator('solo'))->toBeFalse()
+        ->and($check->asCollaborator('partner'))->toBeTrue()
+        ->and($check->asUserTag('tagged'))->toBeTrue()
+        ->and($check->conclusive)->toBeTrue()
+        // The refused request, then one per account and role.
+        ->and(igSent(IG_MEDIA))->toHaveCount(4);
+});
+
+it('keeps the per-role answers across a re-resolved token', function () {
+    $resolved = 0;
+    app()->instance(CredentialsResolver::class, new class($resolved) implements CredentialsResolver
+    {
+        public function __construct(public int &$resolved) {}
+
+        public function resolve(Platform $platform, Credentials $dispatched, array $metadata): Credentials
+        {
+            return Credentials::make(igCreds(['access_token' => ++$this->resolved === 1 ? 'EAAGstale' : 'EAAGfresh']));
+        }
+    });
+    $meta = likeMeta([], ['public.person']);
+    igFake([IG_MEDIA => static function (Request $request) use ($meta) {
+        // The stale token is refused once the collaborator was settled.
+        if ($request->hasHeader('Authorization', 'Bearer EAAGstale') && ! isset($request->data()['collaborators'])) {
+            return igErr('token_invalid')();
+        }
+
+        return $meta($request);
+    }]);
+
+    $check = check(['public.person', 'ok'], ['public.person']);
+
+    expect($check->conclusive)->toBeTrue()
+        ->and($check->asCollaborator('public.person'))->toBeFalse()
+        ->and($check->asUserTag('public.person'))->toBeTrue()
+        ->and($check->asUserTag('ok'))->toBeTrue()
+        ->and($check->containers)->toBe(1);
+});
+
+it('answers per role under the fake', function () {
+    SocialPoster::fake()->refuseTagging('bad');
+
+    $check = SocialPoster::on('instagram')->checkTaggable(['bad', 'ok'], ['ok'], CHECK_IMAGE);
+
+    expect($check->userTags)->toBe(['bad' => false, 'ok' => true])
+        ->and($check->collaborators)->toBe(['ok' => true]);
+});
+
+// --- Open role answers and 1.6.0 drivers -----------------------------------------------------
+
+it('is not conclusive while one role of a refused account is open, and keeps the reason', function () {
+    igFake([IG_MEDIA => igSeq(notOnMedia('public.person'), igErr('server_error'))]);
+
+    $check = check(['public.person'], ['public.person']);
+
+    expect($check->untaggable)->toBe(['public.person'])
+        ->and($check->asCollaborator('public.person'))->toBeFalse()
+        ->and($check->asUserTag('public.person'))->toBeNull()
+        ->and($check->conclusive)->toBeFalse()
+        ->and($check->reason)->toBe(FailureReason::ServerError)
+        ->and($check->error)->not->toBeNull();
+});
+
+it('re-resolves a token for an open role of a refused account', function () {
+    $resolved = 0;
+    app()->instance(CredentialsResolver::class, new class($resolved) implements CredentialsResolver
+    {
+        public function __construct(public int &$resolved) {}
+
+        public function resolve(Platform $platform, Credentials $dispatched, array $metadata): Credentials
+        {
+            return Credentials::make(igCreds(['access_token' => ++$this->resolved === 1 ? 'EAAGstale' : 'EAAGfresh']));
+        }
+    });
+    $meta = likeMeta([], ['public.person']);
+    igFake([IG_MEDIA => static fn (Request $request) => $request->hasHeader('Authorization', 'Bearer EAAGstale') && ! isset($request->data()['collaborators'])
+        ? igErr('token_invalid')()
+        : $meta($request)]);
+
+    $check = check(['public.person'], ['public.person']);
+
+    expect($resolved)->toBe(2)
+        ->and($check->asUserTag('public.person'))->toBeTrue()
+        ->and($check->asCollaborator('public.person'))->toBeFalse()
+        ->and($check->conclusive)->toBeTrue();
+});
+
+it('reads a driver that returns only the lists, as in 1.6.0', function () {
+    app(SocialManager::class)->extend('instagram', fn () => new class(null, new LocalMediaGateway) extends InstagramDriver
+    {
+        public function checkTaggable(PreparedPost $context, array $userTags, array $collaborators): TaggableCheck
+        {
+            return new TaggableCheck(Platform::Instagram, ['alice'], ['bob'], [], null, null, 1);
+        }
+    });
+
+    $check = check(['alice', 'bob'], ['carol']);
+
+    expect($check->taggable)->toBe(['alice'])
+        ->and($check->untaggable)->toBe(['bob'])
+        ->and($check->unknown)->toBe(['carol'])
+        ->and($check->asUserTag('alice'))->toBeTrue()
+        ->and($check->asCollaborator('carol'))->toBeNull()
+        ->and($check->conclusive)->toBeFalse();
+});
+
+it('serialises the per-role maps as JSON objects', function () {
+    $empty = json_encode(TaggableCheck::fromRoles(Platform::Instagram, [], []));
+    $numeric = json_encode(TaggableCheck::fromRoles(Platform::Instagram, ['0' => true, '1' => false], []));
+
+    expect($empty)->toContain('"user_tags":{}')->toContain('"collaborators":{}')
+        ->and($numeric)->toContain('"user_tags":{"0":true,"1":false}');
+});
+
+it('checks an account once, in its roles together, after an unnamed 2207018', function () {
+    igFake([IG_MEDIA => static function (Request $request) {
+        return in_array('priv', sent($request), true)
+            ? igRes(['error' => ['message' => 'Invalid user id', 'code' => 110, 'error_subcode' => 2207018, 'error_user_msg' => 'Some accounts are not available.']], 400)()
+            : Http::response(['id' => 'c1']);
+    }]);
+
+    $check = check(['priv', 'ok'], ['priv']);
+
+    expect($check->untaggable)->toBe(['priv'])
+        ->and($check->userTags)->toBe(['priv' => false, 'ok' => true])
+        ->and($check->collaborators)->toBe(['priv' => false])
+        ->and(igSent(IG_MEDIA))->toHaveCount(3);
+});
+
+it('does not ask again in another container about an account a 2207018 refused', function () {
+    igFake([IG_MEDIA => refusing(['x'])]);
+
+    $tags = array_merge(array_map(static fn (int $n) => "tag{$n}", range(1, 20)), ['x']);
+    $check = check($tags, ['x']);
+
+    expect($check->asUserTag('x'))->toBeFalse()
+        ->and($check->asCollaborator('x'))->toBeFalse()
+        ->and($check->conclusive)->toBeTrue()
+        // Refused, then the first container; the second would only hold x.
+        ->and(igSent(IG_MEDIA))->toHaveCount(2);
+});
+
+it('refuses collaborators only under the fake', function () {
+    SocialPoster::fake()->refuseCollaborating('public.person');
+
+    $check = SocialPoster::on('instagram')->checkTaggable(['public.person'], ['public.person', 'partner'], CHECK_IMAGE);
+
+    expect($check->asUserTag('public.person'))->toBeTrue()
+        ->and($check->asCollaborator('public.person'))->toBeFalse()
+        ->and($check->asCollaborator('partner'))->toBeTrue()
+        ->and($check->untaggable)->toBe(['public.person']);
 });

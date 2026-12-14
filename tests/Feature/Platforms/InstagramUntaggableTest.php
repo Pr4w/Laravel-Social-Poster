@@ -23,6 +23,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Platform;
+use SocialPoster\Events\CredentialsRejected;
 use SocialPoster\Events\PostFailed;
 use SocialPoster\Events\PostPublished;
 use SocialPoster\Exceptions\PermanentException;
@@ -194,7 +195,7 @@ it('creates again without the refused account, in collaborators and user tags, a
         ->and($published->result->issues())->toBe([[
             'code' => PostResult::ISSUE_ACCOUNTS_REMOVED,
             'accounts' => ['bad'],
-            'message' => 'Published without @bad, which Instagram cannot tag (a private profile or a wrong username).',
+            'message' => 'Published without @bad: Instagram refused to tag them (a private profile, a wrong username, or an account it cannot tag on this media).',
         ]])
         ->and($published->result->hasIssues())->toBeTrue();
 });
@@ -524,3 +525,122 @@ it('hands the removed accounts to PostPublished, and fails the post with them wh
             ->and(igSent(IG_PUBLISH))->toBe([]);
     }
 })->with(['on' => [true], 'off' => [false]]);
+
+// --- 2207066 when publishing -------------------------------------------------------------------
+
+/** A 2207066 refusal for this account, as Meta words it. */
+function notOnMedia(string $account): Closure
+{
+    return igRes(['error' => [
+        'message' => 'User not visible',
+        'type' => 'OAuthException',
+        'code' => 210,
+        'error_subcode' => 2207066,
+        'is_transient' => false,
+        'error_user_msg' => "The user {$account} cannot be tagged on this media.",
+        'error_user_title' => 'Cannot Tag User on Media',
+    ]], 400);
+}
+
+it('reads 2207066 as content to fix, not a lost permission', function () {
+    igFake([IG_MEDIA => notOnMedia('public.person')]);
+
+    $e = igCatch(fn () => igDriver()->publish(igPost(options: new InstagramOptions(collaborators: ['public.person']))));
+
+    expect($e)->toBeInstanceOf(PermanentException::class)
+        ->and($e->reason)->toBe(FailureReason::InvalidContent)
+        ->and($e->getMessage())->toBe('Instagram cannot tag @public.person on this media.')
+        ->and($e->context['untaggable'])->toBe(['public.person'])
+        ->and($e->context['subcode'])->toBe(2207066)
+        ->and($e->needsReconnect())->toBeFalse()
+        ->and($e->errorSummary()['category'])->toBe('user_fix');
+});
+
+it('fires no CredentialsRejected for a 2207066 through the job', function () {
+    $rejected = new ArrayObject;
+    Event::listen(CredentialsRejected::class, fn ($event) => $rejected->append($event));
+    igFake([IG_MEDIA => notOnMedia('public.person')]);
+
+    dispatch(new PublishToConnectionJob(
+        Platform::Instagram,
+        new SocialPost(media: [Media::image('https://cdn.example.com/photo.jpg')], caption: 'Hello', options: new InstagramOptions(collaborators: ['public.person'])),
+        Credentials::make(igCreds()),
+        true,
+        null,
+        0,
+        'corr-2207066',
+        'ig-2207066',
+    ));
+
+    expect($rejected)->toHaveCount(0);
+});
+
+it('drops a 2207066 collaborator from the collaborators only, keeping its user tag', function () {
+    dropOn();
+    igFake([
+        IG_MEDIA => static function (Request $request) {
+            return in_array('public.person', (array) ($request->data()['collaborators'] ?? []), true)
+                ? notOnMedia('public.person')()
+                : Http::response(['id' => 'c1']);
+        },
+        IG_PUBLISH => igRes(['id' => 'm1']),
+        'GET /m1' => igRes(['permalink' => 'https://www.instagram.com/p/M1/']),
+    ]);
+
+    $post = igPost(options: new InstagramOptions(
+        extra: ['user_tags' => [['username' => 'public.person', 'x' => 0.5, 'y' => 0.5]]],
+        collaborators: ['public.person', 'partner'],
+    ));
+    $driver = igDriver();
+    $pending = $driver->publish($post);
+    $creates = igSent(IG_MEDIA);
+
+    expect($creates)->toHaveCount(2)
+        ->and($creates[1]->data()['collaborators'])->toBe(['partner'])
+        ->and($creates[1]->data()['user_tags'])->toBe([['username' => 'public.person', 'x' => 0.5, 'y' => 0.5]])
+        ->and($pending->state['not_collaborators'])->toBe(['public.person'])
+        ->and($pending->state)->not->toHaveKey('untaggable');
+
+    $published = igDriver()->resume($post, $pending->state);
+
+    expect($published->result->issues())->toBe([[
+        'code' => PostResult::ISSUE_COLLABORATORS_REMOVED,
+        'accounts' => ['public.person'],
+        'message' => 'Published without @public.person as collaborators: Instagram cannot invite them on this media.',
+    ]]);
+});
+
+it('drops a 2207066 account that is only a user tag from the user tags', function () {
+    dropOn();
+    igFake([IG_MEDIA => igSeq(notOnMedia('tagged.only'), igRes(['id' => 'c1']))]);
+
+    $post = igPost(options: new InstagramOptions(extra: ['user_tags' => [['username' => 'tagged.only', 'x' => 0.5, 'y' => 0.5], ['username' => 'ok', 'x' => 0.1, 'y' => 0.1]]]));
+    $pending = igDriver()->publish($post);
+
+    expect(igSent(IG_MEDIA)[1]->data()['user_tags'])->toBe([['username' => 'ok', 'x' => 0.1, 'y' => 0.1]])
+        ->and($pending->state['untaggable'])->toBe(['tagged.only']);
+});
+
+it('reports an account refused in both roles once, as removed', function () {
+    dropOn();
+    // 2207066 for the collaborator, then for the same account as a user tag.
+    igFake([
+        IG_MEDIA => igSeq(notOnMedia('x.account'), notOnMedia('x.account'), igRes(['id' => 'c1'])),
+        IG_PUBLISH => igRes(['id' => 'm1']),
+        'GET /m1' => igRes(['permalink' => 'https://www.instagram.com/p/M1/']),
+    ]);
+
+    $post = igPost(options: new InstagramOptions(
+        extra: ['user_tags' => [['username' => 'x.account', 'x' => 0.5, 'y' => 0.5]]],
+        collaborators: ['x.account', 'partner'],
+    ));
+    $pending = igDriver()->publish($post);
+
+    expect($pending->state['untaggable'])->toBe(['x.account'])
+        ->and($pending->state)->not->toHaveKey('not_collaborators');
+
+    $issues = igDriver()->resume($post, $pending->state)->result->issues();
+
+    expect(array_column($issues, 'code'))->toBe([PostResult::ISSUE_ACCOUNTS_REMOVED])
+        ->and($issues[0]['accounts'])->toBe(['x.account']);
+});

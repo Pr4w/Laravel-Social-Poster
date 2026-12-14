@@ -255,6 +255,8 @@ and an English `message`:
 
 - `accounts_removed`, with `accounts`: accounts Instagram cannot tag, taken out of the collaborators
   and user tags (see [Instagram accounts that cannot be tagged](#instagram-accounts-that-cannot-be-tagged)).
+- `collaborators_removed`, with `accounts`: accounts Instagram cannot invite as collaborators on this
+  media, taken out of the collaborators only.
 - `user_tags_dropped`, `caption_dropped`, `add_on_dropped`, with `platform_code`: Instagram
   published without them. These are `media_publish`'s `config_issue` and
   `caption_add_on_attachment_status`.
@@ -964,7 +966,8 @@ use SocialPoster\Platforms\Instagram\InstagramOptions;
 ### Instagram accounts that cannot be tagged
 
 Instagram refuses the container when an account in `collaborators` or `user_tags` is private or
-does not exist (subcode 2207018). It cannot tell which of the two. Nothing is published. User tags
+does not exist (subcode 2207018), or cannot be tagged on this media (2207066, seen for
+collaborators). Nothing is published. User tags
 go through `extra` on a photo, reel or story, and through `Media::$meta['instagram']` on a carousel
 item.
 
@@ -980,8 +983,9 @@ item.
   $check = SocialPoster::on('instagram')->using($credentials)
       ->checkTaggable(userTags: ['alice'], collaborators: ['partner'], image: $publicJpegUrl);
 
-  $check->untaggable;  // refused accounts
-  $check->conclusive;  // false when some could not be checked ($unknown, $reason)
+  $check->untaggable;                 // refused accounts
+  $check->asCollaborator('partner');  // per role: true, false, or null when not settled
+  $check->conclusive;                 // false when some could not be checked ($unknown, $reason)
   ```
 
   It creates test containers that are never published. The
@@ -1021,7 +1025,7 @@ Queries: `posted()`, `queued()`, `postedNow()`, `validated()`, `recorded()`, `ta
 Unscripted platforms succeed with a generated id (`fake-<platform>-<n>`). Callbacks receive
 `(PreparedPost $post, string $terminal)`. Events are only dispatched after `dispatchEvents()`.
 `checkTaggable()` makes no call: every account is taggable except those given to
-`refuseTagging()`.
+`refuseTagging()` (or to `refuseCollaborating()`, as collaborators only).
 
 ## Configuration
 

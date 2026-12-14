@@ -51,7 +51,8 @@ use SocialPoster\ValueObjects\ValidationResult;
  * Assertion callbacks receive (PreparedPost $post, string $terminal).
  *
  * checkTaggable() makes no call either: every account is taggable, except
- * those given to refuseTagging() and strings that cannot be a username. The
+ * those given to refuseTagging() (refuseCollaborating() for collaborators
+ * only) and strings that cannot be a username. The
  * platform and the image are checked as for real. taggableChecks() lists the
  * checks made.
  */
@@ -81,6 +82,9 @@ class SocialPosterFake extends Poster
 
     /** @var list<string> Accounts checkTaggable() reports as untaggable. */
     protected array $refusedTags = [];
+
+    /** @var list<string> Accounts checkTaggable() refuses as collaborators only. */
+    protected array $refusedCollaborators = [];
 
     /** @var list<array{platform: Platform, user_tags: list<string>, collaborators: list<string>, result: TaggableCheck}> */
     protected array $taggableChecks = [];
@@ -170,6 +174,14 @@ class SocialPosterFake extends Poster
     public function refuseTagging(string ...$accounts): static
     {
         $this->refusedTags = array_values(array_unique(array_merge($this->refusedTags, TaggableCheck::usernames($accounts))));
+
+        return $this;
+    }
+
+    /** checkTaggable() refuses these accounts as collaborators only; they stay taggable as user tags. */
+    public function refuseCollaborating(string ...$accounts): static
+    {
+        $this->refusedCollaborators = array_values(array_unique(array_merge($this->refusedCollaborators, TaggableCheck::usernames($accounts))));
 
         return $this;
     }
@@ -433,11 +445,15 @@ class SocialPosterFake extends Poster
     {
         $tags = TaggableCheck::usernames($userTags);
         $collabs = TaggableCheck::usernames($collaborators);
-        $names = array_values(array_unique(array_merge($tags, $collabs)));
-        [, $invalid] = TaggableCheck::split($names);
-        $untaggable = array_values(array_filter($names, fn (string $name) => in_array($name, $invalid, true) || in_array($name, $this->refusedTags, true)));
+        [, $invalid] = TaggableCheck::split(array_merge($tags, $collabs));
+        $answer = fn (string $name) => ! in_array($name, $invalid, true) && ! in_array($name, $this->refusedTags, true);
+        $asCollaborator = fn (string $name) => $answer($name) && ! in_array($name, $this->refusedCollaborators, true);
 
-        $result = new TaggableCheck($platform, array_values(array_diff($names, $untaggable)), $untaggable);
+        $result = TaggableCheck::fromRoles(
+            $platform,
+            array_combine($tags, array_map($answer, $tags)),
+            array_combine($collabs, array_map($asCollaborator, $collabs)),
+        );
         $this->taggableChecks[] = ['platform' => $platform, 'user_tags' => $tags, 'collaborators' => $collabs, 'result' => $result];
 
         return $result;

@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.7.0] - 2026-12-14
+
+### Fixed
+
+- Instagram 2207066 (code 210, "User not visible": an account that cannot be tagged on this media,
+  seen for collaborators) was read as a missing permission. That gave category `reconnect` and
+  fired `CredentialsRejected`. It is now `InvalidContent` with the account in context `untaggable`.
+- With `drop_untaggable`, a 2207066 collaborator leaves the collaborators only, and its user tag
+  stays. `PostResult::issues()` lists it as `collaborators_removed`.
+- `checkTaggable()` takes 2207066 as a refusal, in the role it was for. Before, the account was left
+  unknown and the check stopped.
+
+### Added
+
+- Per-role answers in `TaggableCheck`: `userTags` and `collaborators` map each account to `true`,
+  `false` or `null`. Read them with `asUserTag()` and `asCollaborator()`, or build a check with
+  `TaggableCheck::fromRoles()`. `untaggable` means refused in at least one role asked for.
+  `toArray()` and the JSON gain `user_tags` and `collaborators` (JSON objects).
+- `SocialPosterFake::refuseCollaborating()`: refused as collaborators only.
+
+### Changed
+
+- `conclusive` is false while any role answer is open, even for an account refused in its other
+  role. The reason is kept, and a refreshable token is re-resolved for the answers left.
+- A driver that returns only the lists (1.6.0) still works: the builder reads the lists for the
+  accounts missing from its maps.
+- The `accounts_removed` issue message no longer claims a private profile or a wrong username, since
+  a 2207066 user tag lands there too.
+
 ## [1.6.0] - 2026-12-14
 
 ### Added
@@ -607,6 +636,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.7.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.1...v1.4.0

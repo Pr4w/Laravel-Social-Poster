@@ -478,6 +478,7 @@ the `error` object. Checks run in this order:
 | 2207052 | Media could not be fetched from its URL | Permanent | `MediaRejected` |
 | 2207004, 2207005, 2207009, 2207023, 2207026, 2207028 | Image over 8 MB, image format, aspect ratio, media type, video format, carousel size | Permanent | `MediaRejected` |
 | 2207018 (code 110) | An account in `collaborators` or `user_tags` is private or does not exist. The accounts Meta names are in `untaggable`. With `drop_untaggable` the container is created again without them (see [Accounts that cannot be tagged](#accounts-that-cannot-be-tagged)) | Permanent | `InvalidContent` |
+| 2207066 (code 210) | An account cannot be tagged on this media, seen for a collaborator. The account is in `untaggable`. Code 210 is not a missing permission here: no reconnect | Permanent | `InvalidContent` |
 | 2207010, 2207035, 2207036, 2207037, 2207040, 2207057 | Caption length or tag counts, product tags, more than 20 tagged accounts, `thumb_offset` | Permanent | `InvalidContent` |
 | 2207050 | Account temporarily restricted | Permanent | `AccountRestricted` |
 | 2207051 | Blocked as possible spam (comes with code 4) | Permanent, `spam_block = true` | `AccountRestricted` |
@@ -514,21 +515,32 @@ exception carries).
 
 ### Accounts that cannot be tagged
 
-A private or missing account in `collaborators` or `user_tags` makes Meta refuse the container create
-with code 110, subcode 2207018. Meta does not say which of the two. Its `error_user_msg` names the
-accounts: "The following user(s) cannot be accessed: a, b". Nothing is created, so nothing can be
-published twice.
+Meta refuses the container create, and nothing is created, so nothing can be published twice:
+
+- **2207018 (code 110):** a private or missing account in `collaborators` or `user_tags`. Meta does
+  not say which of the two. Its `error_user_msg` names the accounts: "The following user(s) cannot be
+  accessed: a, b".
+- **2207066 (code 210, "User not visible"):** an account that cannot be tagged on this media. It was
+  seen live for a public personal account invited as a collaborator, which was accepted as a user tag.
+  Its `error_user_msg` names one account: "The user x cannot be tagged on this media".
+
+Meta checks the collaborators first, then the user tags, then the image.
 
 - **Default:** `PermanentException(InvalidContent)`, category `user_fix`, with the accounts in the
   context (`untaggable`).
-- **`drop_untaggable = true`:** the named accounts that the request tags are taken out of the
-  collaborators and the user tags, and the create is sent again, up to 5 creates per container.
-  - The accounts are kept in the state (`untaggable`). Every later create of the publish leaves them
-    out: carousel items, the parent, a re-created container.
+- **`drop_untaggable = true`:** the named accounts that the request tags are taken out, and the
+  create is sent again, up to 5 creates per container.
+  - After a 2207018 they leave the collaborators and the user tags. After a 2207066, an account that
+    is a collaborator leaves the collaborators only (its user tag stays); otherwise it leaves the user
+    tags.
+  - The accounts are kept in the state (`untaggable`, and `not_collaborators` for those removed from
+    the collaborators only). Every later create of the publish leaves them out: carousel items, the
+    parent, a re-created container.
   - A refusal that drops accounts is not logged. Only one that stands is.
   - A restart of the whole publish by the job (`restart = true`) starts with nothing dropped: its
     first create is refused again, then the accounts are dropped again.
-  - The result lists them in `PostResult::issues()` (`accounts_removed`).
+  - The result lists them in `PostResult::issues()`: `accounts_removed`, and `collaborators_removed`
+    for those removed from the collaborators only.
   - A refusal that names no account, or only accounts the request does not tag, still fails the
     post.
 - **Checking first:** use `checkTaggable()` (next section).
@@ -544,7 +556,7 @@ $check = SocialPoster::on('instagram')
         image: 'https://cdn.example.com/check.jpg', // or api.instagram.taggable_check_image
     );
 
-$check->untaggable;  // ['bob']: private, or a wrong username
+$check->untaggable;  // ['bob']: refused in a role it was asked for
 $check->taggable;    // ['alice', 'partner']
 $check->conclusive;  // false when some accounts could not be checked ($unknown)
 $check->reason;      // ?FailureReason of what kept them from being checked
@@ -554,9 +566,15 @@ How it works:
 - The driver creates a test container (`POST /{account_id}/media`) with the image, the user tags
   (each at x = y = 0.5) and the collaborators, and no caption. The container is never published and
   expires after 24 hours.
-- A 2207018 names the refused accounts. They are taken out and the create is sent again, until a
-  container is created: every account left can be tagged. When Meta names no account of the
-  request, each account is checked on its own.
+- Each refusal names accounts, which are taken out before the create is sent again, until a
+  container is created: every account left can be tagged in its role.
+  - A 2207018 account is refused in both roles.
+  - A 2207066 account is refused as a collaborator when it is one, else as a user tag. It can still
+    be accepted in the other role.
+- When Meta names no account of the request, each account is checked on its own, in each role.
+- An account a 2207018 refused is not asked about again in another container.
+- A 2207066 is taken to be about the collaborator whenever the named account is one in the request,
+  since Meta checks collaborators first. This guess has only been seen to hold for collaborators.
 - Up to 20 user tags and 3 collaborators go in one container; more accounts take more containers.
   An account asked for in both roles is taggable once both were accepted.
 - A string that cannot be a username (letters, digits, `.` and `_`, 30 at most) is refused without
@@ -564,19 +582,27 @@ How it works:
 - A create answered without a container id does not count: its accounts stay unknown.
 
 What it returns:
-- Usernames are lowercased, without `@`. `isTaggable('name')` answers `true`, `false` or `null`
-  (not checked).
-- A refused account is a result, never an exception. Any other failure leaves the accounts it kept
-  from being checked in `$unknown`, with `$reason`, `$message` and `$error` (the exception). The
-  accounts already settled stay settled. Such failures include a token, a limit, the network, an
+- Usernames are lowercased, without `@`.
+- Per role: `$check->userTags` and `$check->collaborators` map each account to `true` (accepted),
+  `false` (refused) or `null` (not settled). `asUserTag('name')` and `asCollaborator('name')` read
+  them, so an app can keep someone as a user tag when Instagram refuses them as a collaborator.
+- Over both roles: `taggable` (accepted in every role asked for), `untaggable` (refused in one at
+  least) and `unknown`. `isTaggable('name')` answers `true`, `false` or `null`.
+- `conclusive` is true once every answer is settled, in every role. An account refused as a
+  collaborator whose user tag could not be checked is untaggable, but the check is not conclusive and
+  keeps the reason.
+- A refused account is a result, never an exception. Any other failure leaves the answers it kept
+  from being settled `null` (the account is in `$unknown` unless refused in another role), with
+  `$reason`, `$message` and `$error` (the exception). The answers already settled stay settled. Such failures include a token, a limit, the network, an
   image Instagram cannot fetch, missing credentials, a request authorizer or a resolver that throws.
 - Refusals are not logged. Other API errors are, as in a publish.
 - The credentials go through the `CredentialsResolver`, as in `postNow()`. A rejected token the
-  resolver may refresh is re-resolved once, and the accounts left are checked again.
+  resolver may refresh is re-resolved once, and the answers left are checked again.
 - The check's temporary media (a downloaded or converted image) is deleted when it ends.
 - No event fires and nothing is recorded.
 - Under `SocialPoster::fake()` no call is made. Every account is taggable except those given to
-  `refuseTagging()` and strings that cannot be a username. The platform and the image are checked as
+  `refuseTagging()` (`refuseCollaborating()` refuses them as collaborators only) and strings that
+  cannot be a username. The platform and the image are checked as
   for real. `taggableChecks()` and `assertCheckedTaggable()` read the checks made.
 
 Cost:
@@ -584,13 +610,16 @@ Cost:
   It does not count against the publishing limit.
 - Each create is one Graph call against the app's rate limit. A refused create makes no container.
 
-Not confirmed live:
-- Whether Meta checks the accounts before downloading the image. If the download fails first, the
-  accounts come back unknown.
-- Whether an account can be taggable but not invitable as a collaborator. Each list is sent in its
-  own parameter, but a refusal does not say which parameter it was for.
-- How Meta words a refusal naming several accounts. The parser reads comma, "and" and "or" lists,
-  and checks the accounts one by one when it finds none.
+Confirmed live (December 2026):
+- Meta checks the accounts before the image: with a broken image, a refused account still comes back
+  as 2207018. The image error only shows once every account passes.
+- Collaborators are checked before user tags. A 2207018 for a collaborator names only the
+  collaborators, and the user tags are checked on the next create.
+- Several refused accounts are named together: "a, b".
+- An account can be accepted as a user tag and refused as a collaborator (2207066).
+
+Not tested yet: an account restricted to adults, and a professional account that refuses
+collaborations.
 
 `business_discovery` cannot do this check:
 - It only finds professional accounts, so a public personal account (which can be tagged) would look

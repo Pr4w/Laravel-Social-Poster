@@ -34,6 +34,7 @@ use SocialPoster\Testing\SocialPosterFake;
  * @method static void assertThreaded(\SocialPoster\Enums\Platform|string $platform, array<int, string|\SocialPoster\ValueObjects\ThreadReply>|callable|null $replies = null)
  * @method static void assertReconciled(string|null $key = null)
  * @method static \SocialPoster\Testing\SocialPosterFake refuseTagging(string ...$accounts)
+ * @method static \SocialPoster\Testing\SocialPosterFake refuseCollaborating(string ...$accounts)
  * @method static list<array{platform: \SocialPoster\Enums\Platform, user_tags: list<string>, collaborators: list<string>, result: \SocialPoster\ValueObjects\TaggableCheck}> taggableChecks()
  * @method static void assertCheckedTaggable(callable|null $callback = null)
  *

@@ -139,6 +139,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         2207028 => 'An Instagram carousel needs between 2 and 10 items.',
         2207032 => 'Instagram failed to create the media container.',
         2207018 => 'Instagram cannot tag one of the accounts (a private profile or a wrong username).',
+        2207066 => 'Instagram cannot tag one of the accounts on this media.',
         2207035 => 'Product tags on a video cannot have positions.',
         2207036 => 'Product tags on a photo need positions.',
         2207037 => 'Instagram could not add all the product tags (a wrong or deleted product, or one the account may not tag).',
@@ -161,6 +162,16 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
      * @var list<string>
      */
     private array $untaggable = [];
+
+    /**
+     * Accounts this publish no longer invites as collaborators (lowercased),
+     * because Instagram refused them there (2207066, "cannot be tagged on
+     * this media") and api.instagram.drop_untaggable is on. They stay in the
+     * user tags. Kept like $untaggable, under the state key 'not_collaborators'.
+     *
+     * @var list<string>
+     */
+    private array $notCollaborators = [];
 
     /** True while restart() runs publish(), which must keep the accounts dropped so far. */
     private bool $restarting = false;
@@ -472,6 +483,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
     {
         if (! $this->restarting) {
             $this->untaggable = [];
+            $this->notCollaborators = [];
         }
 
         $this->assertCredentials($post);
@@ -507,6 +519,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
 
         $state = $this->normaliseState($post, $state);
         $this->untaggable = $this->untaggableIn($state);
+        $this->notCollaborators = $this->untaggableIn($state, 'not_collaborators');
 
         // A wait longer than the queue can delay (over 900s) runs as several hops.
         $notBefore = (int) ($state['not_before'] ?? 0);
@@ -1866,6 +1879,10 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             $state['untaggable'] = $this->untaggable;
         }
 
+        if ($this->notCollaborators !== []) {
+            $state['not_collaborators'] = $this->notCollaborators;
+        }
+
         $max = $this->clampDelay(PHP_INT_MAX);
 
         if ($delay > $max) {
@@ -1945,7 +1962,15 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             $issues[] = [
                 'code' => PostResult::ISSUE_ACCOUNTS_REMOVED,
                 'accounts' => $this->untaggable,
-                'message' => 'Published without '.$this->handles($this->untaggable).', which Instagram cannot tag (a private profile or a wrong username).',
+                'message' => 'Published without '.$this->handles($this->untaggable).': Instagram refused to tag them (a private profile, a wrong username, or an account it cannot tag on this media).',
+            ];
+        }
+
+        if ($this->notCollaborators !== []) {
+            $issues[] = [
+                'code' => PostResult::ISSUE_COLLABORATORS_REMOVED,
+                'accounts' => $this->notCollaborators,
+                'message' => 'Published without '.$this->handles($this->notCollaborators).' as collaborators: Instagram cannot invite them on this media.',
             ];
         }
 
@@ -1997,13 +2022,16 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
 
     /**
      * Create test containers with the accounts as user tags and collaborators,
-     * never published (each expires after 24 hours). A 2207018 names the
-     * refused accounts: they are taken out and the create is sent again, until
-     * a container is created (every account left is taggable) or Meta names no
-     * account of the request (each is then checked on its own). A string that
-     * cannot be a username is refused without a call. Up to 20 user tags and 3
-     * collaborators per container. An account asked for in both roles is
-     * taggable once both were accepted.
+     * never published (each expires after 24 hours). Up to 20 user tags and 3
+     * collaborators per container. Each refusal names accounts, which are
+     * taken out and the create sent again, until a container is created:
+     * - 2207018 (private, or a wrong username): refused in both roles;
+     * - 2207066 (cannot be tagged on this media): refused as a collaborator
+     *   when it is one (Instagram checks collaborators first), else as a user
+     *   tag; it may still be accepted in the other role.
+     * When Meta names no account of the request, each account is checked on
+     * its own, in each role. A string that cannot be a username is refused
+     * without a call.
      *
      * @param  list<string>  $userTags
      * @param  list<string>  $collaborators
@@ -2012,11 +2040,9 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
     {
         [$tags, $invalidTags] = TaggableCheck::split($userTags);
         [$collabs, $invalidCollabs] = TaggableCheck::split($collaborators);
-        $invalid = array_values(array_unique(array_merge($invalidTags, $invalidCollabs)));
-        $names = array_values(array_unique(array_merge($tags, $collabs)));
 
-        if ($names === []) {
-            return new TaggableCheck(Platform::Instagram, untaggable: $invalid);
+        if ($tags === [] && $collabs === []) {
+            return TaggableCheck::fromRoles(Platform::Instagram, array_fill_keys($invalidTags, false), array_fill_keys($invalidCollabs, false));
         }
 
         try {
@@ -2029,12 +2055,16 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
 
             $url = $this->mediaUrl($this->transformMedia($context, $image));
         } catch (Throwable $e) {
-            $error = $this->checkError($e);
-
-            return new TaggableCheck(Platform::Instagram, untaggable: $invalid, unknown: $names, reason: $error->reason, message: $error->getMessage(), error: $error);
+            return TaggableCheck::fromRoles(
+                Platform::Instagram,
+                array_fill_keys($tags, null) + array_fill_keys($invalidTags, false),
+                array_fill_keys($collabs, null) + array_fill_keys($invalidCollabs, false),
+                0,
+                $this->checkError($e),
+            );
         }
 
-        $result = ['tags' => [], 'collabs' => [], 'untaggable' => [], 'containers' => 0, 'error' => null];
+        $result = ['tags' => array_fill_keys($tags, null), 'collabs' => array_fill_keys($collabs, null), 'containers' => 0, 'error' => null];
         $containers = max((int) ceil(count($tags) / self::CHECK_USER_TAGS), (int) ceil(count($collabs) / self::CHECK_COLLABORATORS));
 
         for ($i = 0; $i < $containers && $result['error'] === null; $i++) {
@@ -2047,52 +2077,35 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             );
         }
 
-        $untaggable = array_values(array_unique(array_merge($invalid, $result['untaggable'])));
-        $taggable = [];
-        $unknown = [];
-
-        foreach ($names as $name) {
-            if (in_array($name, $untaggable, true)) {
-                continue;
-            }
-
-            $accepted = (! in_array($name, $tags, true) || in_array($name, $result['tags'], true))
-                && (! in_array($name, $collabs, true) || in_array($name, $result['collabs'], true));
-
-            if ($accepted) {
-                $taggable[] = $name;
-            } else {
-                $unknown[] = $name;
-            }
-        }
-
-        $error = $unknown === [] ? null : ($result['error'] ?? new PermanentException('Instagram did not settle every account.', Platform::Instagram, FailureReason::Unknown));
-
-        return new TaggableCheck(
+        return TaggableCheck::fromRoles(
             Platform::Instagram,
-            $taggable,
-            $untaggable,
-            $unknown,
-            $error?->reason,
-            $error?->getMessage(),
+            $result['tags'] + array_fill_keys($invalidTags, false),
+            $result['collabs'] + array_fill_keys($invalidCollabs, false),
             $result['containers'],
-            $error,
+            $result['error'] ?? new PermanentException('Instagram did not settle every account.', Platform::Instagram, FailureReason::Unknown),
         );
     }
 
     /**
-     * One test container: create, take out the accounts a 2207018 names, and
-     * create again. Adds to $result (the accounts accepted per role, the
-     * refused ones, the containers made); a failure for another reason is
-     * kept in $result['error'] and ends the check.
+     * One test container: create, take out the accounts a refusal names, and
+     * create again. Records each account's answer per role in $result; a
+     * failure for another reason is kept in $result['error'] and ends the check.
      *
      * @param  list<string>  $tags
      * @param  list<string>  $collabs
-     * @param  array{tags: list<string>, collabs: list<string>, untaggable: list<string>, containers: int, error: ?SocialPosterException}  $result
+     * @param  array{tags: array<array-key, ?bool>, collabs: array<array-key, ?bool>, containers: int, error: ?SocialPosterException}  $result
      */
     private function checkBatch(PreparedPost $context, string $url, array $tags, array $collabs, array &$result): void
     {
-        while ($tags !== [] || $collabs !== []) {
+        while (true) {
+            // An answer already refused (a 2207018 settles every role) is not asked again.
+            $tags = array_values(array_filter($tags, static fn (string $name) => ($result['tags'][$name] ?? null) !== false));
+            $collabs = array_values(array_filter($collabs, static fn (string $name) => ($result['collabs'][$name] ?? null) !== false));
+
+            if ($tags === [] && $collabs === []) {
+                return;
+            }
+
             $params = ['image_url' => $url];
 
             if ($tags !== []) {
@@ -2122,47 +2135,103 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
                 }
 
                 $result['containers']++;
-                array_push($result['tags'], ...$tags);
-                array_push($result['collabs'], ...$collabs);
+                $this->settle($result, $tags, $collabs, true);
 
                 return;
             }
 
             $exception = $this->unloggedError($response, $context);
+            $subcode = (int) ($exception->context['subcode'] ?? 0);
 
-            if ((int) ($exception->context['subcode'] ?? 0) !== 2207018) {
+            if ($subcode !== 2207018 && $subcode !== 2207066) {
                 $this->reportError($response, $exception);
                 $result['error'] = $exception;
 
                 return;
             }
 
-            $remaining = array_values(array_unique(array_merge($tags, $collabs)));
             $named = array_map(fn ($name) => is_string($name) ? $this->normaliseUsername($name) : '', (array) ($exception->context['untaggable'] ?? []));
-            $named = array_values(array_intersect($remaining, $named));
 
-            if ($named === []) {
-                if (count($remaining) === 1) {
-                    $result['untaggable'][] = $remaining[0];
+            if ($subcode === 2207018) {
+                // The account itself: refused in every role it was asked for, in any container.
+                $refused = array_values(array_intersect(array_values(array_unique(array_merge($tags, $collabs))), $named));
+                $refusedTags = array_values(array_intersect($tags, $refused));
+                $refusedCollabs = array_values(array_intersect($collabs, $refused));
+                $this->settleEverywhere($result, $refused);
+            } else {
+                // This media: the collaborators are checked first.
+                $refusedCollabs = array_values(array_intersect($collabs, $named));
+                $refusedTags = $refusedCollabs === [] ? array_values(array_intersect($tags, $named)) : [];
+            }
+
+            if ($refusedTags === [] && $refusedCollabs === []) {
+                // Meta named no account of this request: settled only when the
+                // request held one account in one role, or one account and a
+                // 2207018 (about the account, whatever the role).
+                if (count($tags) + count($collabs) === 1 || ($subcode === 2207018 && count(array_unique(array_merge($tags, $collabs))) === 1)) {
+                    [$refusedTags, $refusedCollabs] = [$tags, $collabs];
+
+                    if ($subcode === 2207018) {
+                        $this->settleEverywhere($result, array_values(array_unique(array_merge($tags, $collabs))));
+                    }
+                } else {
+                    // Each account on its own, in each role. A 2207018 settles
+                    // every role of its account, so the other one is skipped.
+                    foreach ($collabs as $name) {
+                        if ($result['error'] === null) {
+                            $this->checkBatch($context, $url, [], [$name], $result);
+                        }
+                    }
+
+                    foreach ($tags as $name) {
+                        if ($result['error'] === null) {
+                            $this->checkBatch($context, $url, [$name], [], $result);
+                        }
+                    }
 
                     return;
                 }
-
-                // Meta named no account of this request: check each on its own.
-                foreach ($remaining as $name) {
-                    if ($result['error'] !== null) {
-                        return;
-                    }
-
-                    $this->checkBatch($context, $url, in_array($name, $tags, true) ? [$name] : [], in_array($name, $collabs, true) ? [$name] : [], $result);
-                }
-
-                return;
             }
 
-            array_push($result['untaggable'], ...$named);
-            $tags = array_values(array_diff($tags, $named));
-            $collabs = array_values(array_diff($collabs, $named));
+            $this->settle($result, $refusedTags, $refusedCollabs, false);
+            $tags = array_values(array_diff($tags, $refusedTags));
+            $collabs = array_values(array_diff($collabs, $refusedCollabs));
+        }
+    }
+
+    /**
+     * Refuse these accounts in every role they were asked for, in any container.
+     *
+     * @param  array{tags: array<array-key, ?bool>, collabs: array<array-key, ?bool>, containers: int, error: ?SocialPosterException}  $result
+     * @param  list<string>  $names
+     */
+    private function settleEverywhere(array &$result, array $names): void
+    {
+        foreach ($names as $name) {
+            foreach (['tags', 'collabs'] as $role) {
+                if (array_key_exists($name, $result[$role])) {
+                    $result[$role][$name] = false;
+                }
+            }
+        }
+    }
+
+    /**
+     * Record an answer for these accounts in these roles. A refusal is final:
+     * a later acceptance does not undo it.
+     *
+     * @param  array{tags: array<array-key, ?bool>, collabs: array<array-key, ?bool>, containers: int, error: ?SocialPosterException}  $result
+     * @param  list<string>  $tags
+     * @param  list<string>  $collabs
+     */
+    private function settle(array &$result, array $tags, array $collabs, bool $accepted): void
+    {
+        foreach (['tags' => $tags, 'collabs' => $collabs] as $role => $names) {
+            foreach ($names as $name) {
+                if (($result[$role][$name] ?? null) !== false) {
+                    $result[$role][$name] = $accepted;
+                }
+            }
         }
     }
 
@@ -2204,12 +2273,40 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
     }
 
     /**
-     * The usernames in "The following user(s) cannot be accessed: a, b".
+     * 2207066 (code 210, "User not visible"): Instagram cannot tag this account
+     * on this media. Seen for a public personal account invited as a
+     * collaborator that could be a user tag. Meta names the account in "The
+     * user x cannot be tagged on this media"; it goes in the context
+     * ('untaggable'); nothing was created.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    protected function cannotTagOnMediaException(string $message, array $context): PermanentException
+    {
+        $userMessage = is_string($context['error_user_msg'] ?? null) ? $context['error_user_msg'] : $message;
+        $accounts = $this->untaggableAccounts($userMessage);
+
+        $text = $accounts === []
+            ? self::SUBCODE_MESSAGES[2207066]
+            : 'Instagram cannot tag '.$this->handles($accounts).' on this media.';
+
+        return new PermanentException($text, Platform::Instagram, FailureReason::InvalidContent, $context + ['untaggable' => $accounts]);
+    }
+
+    /**
+     * The usernames in "The following user(s) cannot be accessed: a, b"
+     * (2207018), or in "The user x cannot be tagged on this media" (2207066).
      *
      * @return list<string>
      */
     protected function untaggableAccounts(string $text): array
     {
+        if (preg_match('/\bthe user\s+(\S+)\s+cannot be tagged/i', $text, $match)) {
+            $name = strtolower((string) preg_replace('/^[^A-Za-z0-9._]+|[^A-Za-z0-9_]+$/', '', $match[1]));
+
+            return preg_match('/^[a-z0-9._]{1,30}$/', $name) ? [$name] : [];
+        }
+
         // The list runs to the end of its line, a parenthesis, or its sentence (a username never ends with a period).
         if (! preg_match('/cannot be accessed\s*:\s*([^\r\n(]+)/i', $text, $match)) {
             return [];
@@ -2242,20 +2339,32 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
      */
     protected function dropUntaggable(SocialPosterException $e, array $sent): bool
     {
-        $new = array_values(array_diff($this->untaggableNamed($e, $sent), $this->untaggable));
+        $named = $this->untaggableNamed($e, $sent);
+        $asCollaborators = [];
 
-        if ($new === []) {
+        // 2207066 refuses a collaborator that may stay a user tag; Instagram checks collaborators first.
+        if ((int) ($e->context['subcode'] ?? 0) === 2207066) {
+            $asCollaborators = array_values(array_intersect($named, $this->namesIn($sent, 'collaborators')));
+            $named = array_values(array_diff($named, $asCollaborators));
+        }
+
+        $new = array_values(array_diff($named, $this->untaggable));
+        $newCollaborators = array_values(array_diff($asCollaborators, $this->untaggable, $this->notCollaborators));
+
+        if ($new === [] && $newCollaborators === []) {
             return false;
         }
 
         $this->untaggable = array_values(array_unique(array_merge($this->untaggable, $new)));
+        // An account refused everywhere is reported once, as removed.
+        $this->notCollaborators = array_values(array_diff(array_unique(array_merge($this->notCollaborators, $newCollaborators)), $this->untaggable));
 
         return true;
     }
 
     /**
-     * The accounts a 2207018 names that the request tags (lowercased), when
-     * api.instagram.drop_untaggable is on; empty otherwise.
+     * The accounts a 2207018 or 2207066 names that the request tags
+     * (lowercased), when api.instagram.drop_untaggable is on; empty otherwise.
      *
      * @param  array<string, mixed>  $sent
      * @return list<string>
@@ -2295,7 +2404,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
      */
     protected function withoutUntaggable(array $params): array
     {
-        if ($this->untaggable === []) {
+        if ($this->untaggable === [] && $this->notCollaborators === []) {
             return $params;
         }
 
@@ -2310,7 +2419,8 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
                 continue;
             }
 
-            $kept = array_values(array_filter($list, fn ($entry) => ! in_array($this->taggedName($entry), $this->untaggable, true)));
+            $dropped = $key === 'collaborators' ? array_merge($this->untaggable, $this->notCollaborators) : $this->untaggable;
+            $kept = array_values(array_filter($list, fn ($entry) => ! in_array($this->taggedName($entry), $dropped, true)));
 
             if ($kept === []) {
                 unset($params[$key]);
@@ -2330,15 +2440,23 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
      */
     private function taggedAccounts(array $params): array
     {
+        return array_values(array_unique(array_merge($this->namesIn($params, 'collaborators'), $this->namesIn($params, 'user_tags'))));
+    }
+
+    /**
+     * The lowercased usernames of one list param ('collaborators' or 'user_tags').
+     *
+     * @param  array<string, mixed>  $params
+     * @return list<string>
+     */
+    private function namesIn(array $params, string $key): array
+    {
+        [$list] = $this->listParam($params[$key] ?? null);
         $names = [];
 
-        foreach (['collaborators', 'user_tags'] as $key) {
-            [$list] = $this->listParam($params[$key] ?? null);
-
-            foreach ($list ?? [] as $entry) {
-                if (($name = $this->taggedName($entry)) !== '') {
-                    $names[] = $name;
-                }
+        foreach ($list ?? [] as $entry) {
+            if (($name = $this->taggedName($entry)) !== '') {
+                $names[] = $name;
             }
         }
 
@@ -2390,14 +2508,14 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
     }
 
     /**
-     * The accounts dropped so far, from a state.
+     * The accounts dropped so far, from a state ('untaggable', or 'not_collaborators').
      *
      * @param  array<string, mixed>  $state
      * @return list<string>
      */
-    private function untaggableIn(array $state): array
+    private function untaggableIn(array $state, string $key = 'untaggable'): array
     {
-        $accounts = $state['untaggable'] ?? [];
+        $accounts = $state[$key] ?? [];
 
         if (! is_array($accounts)) {
             return [];
@@ -2693,6 +2811,11 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
     {
         if ($subcode === 2207018) {
             return $this->untaggableException($message, $context);
+        }
+
+        // Code 210, which the shared Meta table would call a missing permission.
+        if ($subcode === 2207066) {
+            return $this->cannotTagOnMediaException($message, $context);
         }
 
         $known = self::SUBCODE_MESSAGES[$subcode] ?? null;

@@ -43,6 +43,8 @@ final class PostResult implements Arrayable, JsonSerializable
     /** issues() codes: what a live post went out without. */
     public const ISSUE_ACCOUNTS_REMOVED = 'accounts_removed';
 
+    public const ISSUE_COLLABORATORS_REMOVED = 'collaborators_removed';
+
     public const ISSUE_USER_TAGS_DROPPED = 'user_tags_dropped';
 
     public const ISSUE_CAPTION_DROPPED = 'caption_dropped';
@@ -100,6 +102,8 @@ final class PostResult implements Arrayable, JsonSerializable
      *
      * - accounts_removed: accounts the platform cannot tag were taken out of
      *   the collaborators and user tags (Instagram, api.instagram.drop_untaggable);
+     * - collaborators_removed: accounts the platform cannot invite as
+     *   collaborators on this media were taken out of the collaborators only;
      * - user_tags_dropped, caption_dropped, add_on_dropped: the platform
      *   published without them (Instagram media_publish config_issue and
      *   caption_add_on_attachment_status);
