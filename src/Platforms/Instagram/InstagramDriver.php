@@ -2874,7 +2874,12 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         );
     }
 
-    /** Reels and carousel videos: 23-60 fps, as the IG User Media reference documents. */
+    /**
+     * Reels and carousel videos: 23-60 fps, as the IG User Media reference
+     * documents. Meta documents 1920 px at most, but 4K Reels (2160x3840 and
+     * 3840x2160, H.264 or HEVC, 30 or 60 fps) were published live in December
+     * 2026, so the width goes up to 3840.
+     */
     protected function reelRules(): VideoRules
     {
         return new VideoRules(
@@ -2882,7 +2887,7 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             maxSizeBytes: (int) $this->apiConfig('reel_max_bytes', 314572800),
             minDuration: 3,
             maxDuration: 900,
-            maxWidth: 1920,
+            maxWidth: 3840,
             aspectRatioRange: [0.01, 10.0],
             minFrameRate: (float) $this->apiConfig('min_video_frame_rate', 23),
             maxFrameRate: (float) $this->apiConfig('max_video_frame_rate', 60),
@@ -2898,7 +2903,11 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
         );
     }
 
-    /** Story videos share the reel's container, codec and frame-rate specs. */
+    /**
+     * Story videos share the reel's container, codec and frame-rate specs.
+     * The width stays at Meta's documented 1920 px: no 4K story has been
+     * tried live.
+     */
     protected function storyVideoRules(): VideoRules
     {
         return new VideoRules(

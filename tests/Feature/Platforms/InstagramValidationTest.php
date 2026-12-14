@@ -50,7 +50,7 @@ it('declares the documented Instagram limits', function () {
         ->and($caps->media->image->maxSizeBytes)->toBe(8388608)
         ->and($caps->media->image->aspectRatioRange)->toBe([0.8, 1.91])
         ->and($caps->media->image->conversionTarget('webp'))->toBe('jpg')
-        ->and($caps->media->video->maxWidth)->toBe(1920)
+        ->and($caps->media->video->maxWidth)->toBe(3840)
         ->and($caps->media->video->maxHeight)->toBeNull()
         ->and($caps->media->video->maxSizeBytes)->toBe(314572800)
         ->and($caps->media->video->aspectRatioRange)->toBe([0.01, 10.0])
@@ -107,6 +107,9 @@ it('accepts well-formed posts of every variant', function (array $media, ?Instag
     'reel with a thumb offset' => [[igVideo()], new InstagramOptions(thumbOffsetMs: 2000)],
     'tall story photo' => [[igImage(1080, 2400)], new InstagramOptions(isStory: true)],
     'story video' => [[igVideo(1080, 1920, 15)], new InstagramOptions(isStory: true)],
+    '4K vertical reel' => [[igVideo(2160, 3840)], null],
+    '4K landscape reel' => [[igVideo(3840, 2160)], null],
+    '4K carousel video' => [[igImage(), igVideo(2160, 3840)], null],
     'mixed carousel' => [[igImage(), igVideo(1080, 1350), igImage(1080, 1350)], new InstagramOptions(collaborators: ['a'])],
 ]);
 
@@ -117,7 +120,8 @@ it('rejects media outside the Instagram limits', function (array $media, ?Instag
     'wide feed photo (2:1)' => [[igImage(2000, 1000)], null, 'media.0'],
     'photo over 8 MB' => [[igImage(size: 9000000)], null, 'media.0'],
     'webp photo without a converter' => [[igImage(ext: 'webp')], null, 'media.0'],
-    'reel wider than 1920' => [[igVideo(2160, 3840)], null, 'media.0'],
+    'reel wider than 3840' => [[igVideo(4320, 7680)], null, 'media.0'],
+    'story video wider than 1920' => [[igVideo(2160, 3840, 15)], new InstagramOptions(isStory: true), 'media.0'],
     'reel over 300 MB' => [[igVideo(size: 400000000)], null, 'media.0'],
     'reel shorter than 3s' => [[igVideo(duration: 2)], null, 'media.0'],
     'reel longer than 15 min' => [[igVideo(duration: 901)], null, 'media.0'],

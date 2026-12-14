@@ -83,7 +83,7 @@ foreach ([
     'is_spoiler_media placement on carousels, topic_tag without #',
     'threads_publish error for a container that is already PUBLISHED',
     'THREADS_API__LINK_LIMIT_EXCEEDED body shape',
-    '1920 px video limit: display (rotated) width or coded width',
+    'video width limit: display (rotated) width or coded width',
     'TEXT reply containers: IN_PROGRESS or no status, and 4279009 on reply publish',
     'error code and body of the 250/24h post quota and the 1,000/24h reply quota',
     'Http::pool with 10 concurrent carousel-item creates is not throttled',

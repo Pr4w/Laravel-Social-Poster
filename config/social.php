@@ -375,12 +375,13 @@ return [
             'max_links' => 5,
             'max_alt_text' => 1000,
             'max_carousel_items' => 20,
-            // Media limits: image 8MB, video 1GB, 1-300 s, at most 1920 px wide, 23-60 fps.
+            // Media limits: image 8MB, video 1GB, 1-300 s, at most 3840 px wide, 23-60 fps.
+            // Meta documents 1920 px, but 4K videos publish (checked live).
             'max_image_bytes' => 8388608,
             'max_video_bytes' => 1073741824,
             'min_video_duration' => 1,
             'max_video_duration' => 300,
-            'max_video_width' => 1920,
+            'max_video_width' => 3840,
             'min_video_frame_rate' => 23,
             'max_video_frame_rate' => 60,
             // Replies (first comments): length limit, and what to do when the
@@ -516,11 +517,12 @@ return [
             'photo_max_bytes' => 20971520,
             'photo_max_width' => null,
             'photo_max_height' => null,
-            // Videos: 4GB, 3-600 s (the creator's own maximum is checked at publish), codecs, 23-60 fps.
+            // Videos: 4GB, 3-600 s (the creator's own maximum is checked at publish), 23-60 fps.
+            // video_codecs restricts the codecs (e.g. ['h264', 'hevc']); empty = not checked.
             'video_max_bytes' => 4294967296,
             'video_min_duration' => 3,
             'video_max_duration' => 600,
-            'video_codecs' => ['h264', 'hevc', 'vp8', 'vp9'],
+            'video_codecs' => [],
             'video_min_frame_rate' => 23,
             'video_max_frame_rate' => 60,
         ],

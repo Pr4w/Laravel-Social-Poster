@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.7.1] - 2026-12-14
+
+### Changed
+
+- Video limits follow what the platforms took live in December 2026, not their documentation:
+  - Instagram: reels and carousel videos go up to 3840 px wide (was 1920). Stories keep 1920 px.
+  - Threads: `max_video_width` defaults to 3840 (was 1920), and the codec is no longer checked (was H.264
+    or HEVC; VP9 and AV1 publish).
+  - TikTok: `video_codecs` defaults to `[]`, which no longer checks the codec (was H.264, HEVC, VP8, VP9;
+    AV1 publishes). Listing codecs there still restricts them.
+- An app that published `config/social.php` before this release keeps the old Threads `max_video_width`
+  and TikTok `video_codecs` values: change or remove them there to get the new limits.
+
 ## [1.7.0] - 2026-12-14
 
 ### Fixed
@@ -636,6 +649,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.7.1]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.4.0...v1.5.0

@@ -321,18 +321,21 @@ Validation errors land under `caption`, `comment`, `media.N` and `options.*`.
 
 | | Images | Videos |
 |---|---|---|
-| Formats | `jpg`, `jpeg`, `png` | `mp4`, `mov`; codec `h264` or `hevc` |
+| Formats | `jpg`, `jpeg`, `png` | `mp4`, `mov`; codec not checked |
 | Size | `max_image_bytes` = 8,388,608 (8 MB) | `max_video_bytes` = 1,073,741,824 (1 GB) |
 | Duration | n/a | `min_video_duration` = 1 s to `max_video_duration` = 300 s |
-| Dimensions | none | width at most `max_video_width` = 1920 px (width only; height is not capped) |
+| Dimensions | none | width at most `max_video_width` = 3840 px (width only; height is not capped) |
 | Aspect ratio | 0.1 to 10 (width / height) | 0.01 to 10 |
 | Frame rate | n/a | `min_video_frame_rate` = 23 to `max_video_frame_rate` = 60 fps, with 0.5 fps of tolerance (23.976 and 59.94 pass) |
 
-- Extensions are always checked. Size, duration, dimensions, aspect ratio, codec and frame rate are
+- Meta documents H.264 or HEVC and 1920 px at most. H.264, HEVC, VP9 and AV1 videos, and a 2160x3840
+  H.264 video, were published live in December 2026: the codec is not checked and the width goes up to
+  3840 px. A 3840x2160 video has not been tried.
+- Extensions are always checked. Size, duration, dimensions, aspect ratio and frame rate are
   checked only when metadata is known: from the bound `MediaInspector` (ffprobe by default) or from
   the `meta` array given to `Media::image()` / `Media::video()`. Width and height are the display
   values, with rotation applied.
-- Aspect ratios, formats and codecs are fixed in the driver. The other limits are the config keys
+- Aspect ratios and formats are fixed in the driver. The other limits are the config keys
   named in the table.
 - Audio (Threads expects AAC, mono or stereo) and bit rate are not checked before publishing. Threads
   reports them as container errors, mapped below.
@@ -634,7 +637,7 @@ What this means for your code:
 | `max_video_bytes` | `1073741824` | Video size limit |
 | `min_video_duration` | `1` | Seconds |
 | `max_video_duration` | `300` | Seconds |
-| `max_video_width` | `1920` | Pixels (display width) |
+| `max_video_width` | `3840` | Pixels (display width) |
 | `min_video_frame_rate` | `23` | fps |
 | `max_video_frame_rate` | `60` | fps |
 | `max_comment_characters` | `500` | Reply (first comment) limit |
@@ -718,7 +721,7 @@ deletes. See `tests/Live/README.md`.
    accepts (manual, with a first comment).
 8. The error `threads_publish` returns for a container that is already `PUBLISHED`.
 9. The body shape of `THREADS_API__LINK_LIMIT_EXCEEDED` (post 6 distinct links).
-10. Whether the 1920 px limit applies to the display (rotated) width or the coded width.
+10. Whether the width limit applies to the display (rotated) width or the coded width.
 11. Whether TEXT reply containers ever report `IN_PROGRESS` or no status, and whether 4279009 on a
     reply publish clears on retry.
 12. The error code and body for the 250-post and 1,000-reply quotas.

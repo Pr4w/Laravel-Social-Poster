@@ -184,7 +184,7 @@ the fixture or the driver it concerns, and remove the entry.
    `PUBLISHED`. The driver avoids this case by reading the status first.
 9. **Manual.** The `THREADS_API__LINK_LIMIT_EXCEEDED` body shape. Post 6 distinct links;
    the fixture shape is a guess.
-10. **Manual.** Does the 1920 px video limit apply to the display (rotation-corrected)
+10. **Manual.** Does the video width limit apply to the display (rotation-corrected)
     width, or to the coded width?
 11. **Manual.** Do TEXT reply containers ever report `IN_PROGRESS`, or no status? Does
     4279009 on a reply publish clear on retry?

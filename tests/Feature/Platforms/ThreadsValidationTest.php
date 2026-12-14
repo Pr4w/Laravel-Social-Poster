@@ -136,14 +136,16 @@ it('applies the documented video limits', function (array $meta, bool $valid) {
     expect($errors === [])->toBe($valid, json_encode($errors) ?: '');
 })->with([
     'portrait 1440x2560 (height is not capped)' => [['width' => 1440, 'height' => 2560, 'durationSeconds' => 30.0, 'codec' => 'hevc', 'frameRate' => 30.0], true],
-    'landscape 2560x1440 (wider than 1920)' => [['width' => 2560, 'height' => 1440], false],
-    '1920 wide' => [['width' => 1920, 'height' => 1080, 'codec' => 'h264'], true],
+    '4K portrait 2160x3840' => [['width' => 2160, 'height' => 3840, 'codec' => 'h264', 'frameRate' => 30.0], true],
+    '3840 wide' => [['width' => 3840, 'height' => 2160, 'codec' => 'h264'], true],
+    'wider than 3840' => [['width' => 4096, 'height' => 2160], false],
     '300s' => [['durationSeconds' => 300.0], true],
     'over 300s' => [['durationSeconds' => 301.0], false],
     'under 1s' => [['durationSeconds' => 0.5], false],
     '1 GB' => [['sizeBytes' => 1_073_741_824], true],
     'over 1 GB' => [['sizeBytes' => 1_073_741_825], false],
-    'vp9' => [['codec' => 'vp9'], false],
+    'vp9' => [['codec' => 'vp9'], true],
+    'av1' => [['codec' => 'av1'], true],
     '23.976 fps' => [['frameRate' => 23.976], true],
     '20 fps' => [['frameRate' => 20.0], false],
     '59.94 fps' => [['frameRate' => 59.94], true],
@@ -154,17 +156,19 @@ it('applies the documented video limits', function (array $meta, bool $valid) {
 it('lets every limit be overridden through config', function () {
     config([
         'social.api.threads.max_characters' => 10,
-        'social.api.threads.max_video_width' => 3840,
+        'social.api.threads.max_video_width' => 1920,
         'social.api.threads.max_video_duration' => 600,
         'social.api.threads.max_image_bytes' => 1000,
         'social.api.threads.max_carousel_items' => 3,
         'social.api.threads.max_alt_text' => 5,
     ]);
 
-    $driver = K::driver([MOV => new MediaMetadata(width: 2560, height: 1440, durationSeconds: 500.0), PIC => new MediaMetadata(sizeBytes: 2000)]);
+    $driver = K::driver([MOV => new MediaMetadata(width: 1920, height: 1080, durationSeconds: 500.0), PIC => new MediaMetadata(sizeBytes: 2000)]);
+    $wide = K::driver([MOV => new MediaMetadata(width: 2160, height: 3840, durationSeconds: 30.0)]);
 
     expect($driver->validate(K::post(caption: str_repeat('a', 11)))->toArray())->toHaveKey('caption')
         ->and($driver->validate(K::post([Media::video(MOV)], 'ok'))->toArray())->toBe([])
+        ->and($wide->validate(K::post([Media::video(MOV)], 'ok'))->toArray())->toHaveKey('media.0')
         ->and($driver->validate(K::post([Media::image(PIC)], 'ok'))->toArray())->toHaveKey('media.0')
         ->and(K::driver()->validate(K::post(array_fill(0, 4, Media::image('https://x.example/1.jpg')), 'ok'))->toArray())->toHaveKey('media')
         ->and(K::driver()->validate(K::post([Media::image('https://x.example/1.jpg', 'longer')], 'ok'))->toArray())->toHaveKey('media.0');
@@ -177,9 +181,9 @@ it('describes its capabilities', function () {
         ->and($caps->caption->counter)->toBeInstanceOf(ThreadsCounter::class)
         ->and($caps->media->maxCount)->toBe(20)
         ->and($caps->supportsCarousel)->toBeTrue()
-        ->and($caps->media->video->maxWidth)->toBe(1920)
+        ->and($caps->media->video->maxWidth)->toBe(3840)
         ->and($caps->media->video->maxHeight)->toBeNull()
-        ->and($caps->media->video->codecs)->toBe(['h264', 'hevc'])
+        ->and($caps->media->video->codecs)->toBe([])
         ->and($caps->media->image->extensions)->toBe(['jpg', 'jpeg', 'png'])
         ->and($caps->media->document)->toBeNull();
 });

@@ -276,7 +276,7 @@ it('declares the documented limits, counting captions in UTF-16', function () {
         ->and($caps->media->image->maxWidth)->toBeNull()
         ->and($caps->media->video->minFrameRate)->toBe(23.0)
         ->and($caps->media->video->maxFrameRate)->toBe(60.0)
-        ->and($caps->media->video->codecs)->toBe(['h264', 'hevc', 'vp8', 'vp9'])
+        ->and($caps->media->video->codecs)->toBe([])
         ->and($caps->supportsTitle)->toBeTrue()
         ->and($caps->supportsCarousel)->toBeTrue();
 
@@ -360,11 +360,17 @@ it('merges the options validation', function () {
     expect($errors)->toHaveKeys(['cover_timestamp_ms', 'brand_content']);
 });
 
-it('checks frame rate and codec against TikTok\'s video spec', function () {
+it('checks the frame rate, and the codec only when video_codecs lists some', function () {
     $inspector = new TikTokTestInspector(new MediaMetadata(durationSeconds: 20, frameRate: 20.0, codec: 'av1'));
     $errors = ttValidate(ttPost([Media::video(VIDEO_URL)]), ttDriver(inspector: $inspector));
 
-    expect(implode(' ', $errors['media.0']))->toContain('frame rate')->toContain('codec av1');
+    expect(implode(' ', $errors['media.0']))->toContain('frame rate')->not->toContain('codec');
+
+    $inspector = new TikTokTestInspector(new MediaMetadata(durationSeconds: 20, frameRate: 29.97, codec: 'av1'));
+    expect(ttValidate(ttPost([Media::video(VIDEO_URL)]), ttDriver(inspector: $inspector)))->toBe([]);
+
+    config()->set('social.api.tiktok.video_codecs', ['h264', 'hevc']);
+    expect(implode(' ', ttValidate(ttPost([Media::video(VIDEO_URL)]), ttDriver(inspector: $inspector))['media.0']))->toContain('codec av1');
 
     $inspector = new TikTokTestInspector(new MediaMetadata(durationSeconds: 20, frameRate: 29.97, codec: 'hevc'));
     expect(ttValidate(ttPost([Media::video(VIDEO_URL)]), ttDriver(inspector: $inspector)))->toBe([]);

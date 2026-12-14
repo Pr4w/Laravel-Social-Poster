@@ -2018,7 +2018,9 @@ class TikTokDriver extends AbstractPlatform
             minHeight: 360,
             maxWidth: 4096,
             maxHeight: 4096,
-            codecs: array_values((array) $this->apiConfig('video_codecs', ['h264', 'hevc', 'vp8', 'vp9'])),
+            // Empty by default: TikTok took H.264, HEVC and AV1 live (December 2026),
+            // although its documentation lists H.264, HEVC, VP8 and VP9.
+            codecs: array_values((array) $this->apiConfig('video_codecs', [])),
             minFrameRate: (float) $this->apiConfig('video_min_frame_rate', 23),
             maxFrameRate: (float) $this->apiConfig('video_max_frame_rate', 60),
         );

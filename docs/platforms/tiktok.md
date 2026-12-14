@@ -394,7 +394,7 @@ Blank text is left out of the request. `capabilities()` (the fan-out summary) re
 
 | | Photos | Videos |
 |---|---|---|
-| Formats | `jpg`, `jpeg`, `webp` (`png` converted to `jpg`, see above) | `mp4`, `webm`, `mov`; codecs `video_codecs` = `h264`, `hevc`, `vp8`, `vp9` |
+| Formats | `jpg`, `jpeg`, `webp` (`png` converted to `jpg`, see above) | `mp4`, `webm`, `mov`; codec not checked unless `video_codecs` lists some |
 | Size | `photo_max_bytes` = 20,971,520 (20 MB) | `video_max_bytes` = 4,294,967,296 (4 GB) |
 | Duration | n/a | `video_min_duration` = 3 s to `video_max_duration` = 600 s. Direct posts: also the creator's `max_video_post_duration_sec` from `creator_info`, checked at publish (`MediaRejected`, context `max_video_post_duration_sec`, `duration`) |
 | Dimensions | `photo_max_width`, `photo_max_height`: `null` (not checked) | 360 to 4096 px wide and high (fixed in the driver) |
@@ -812,7 +812,7 @@ keeps the string TikTok sent, and `is()` treats both spellings as the same event
 | `photo_max_width`, `photo_max_height` | `null` | Photo dimension limits; `null` = not checked |
 | `video_max_bytes` | `4294967296` | Video size limit |
 | `video_min_duration`, `video_max_duration` | `3`, `600` | Seconds |
-| `video_codecs` | `['h264', 'hevc', 'vp8', 'vp9']` | Accepted codecs |
+| `video_codecs` | `[]` | Accepted codecs; empty = not checked. TikTok documents H.264, HEVC, VP8 and VP9, and took AV1 live (December 2026) |
 | `video_min_frame_rate`, `video_max_frame_rate` | `23`, `60` | fps |
 | `timeout` | `social.http_timeout` (60) | Read timeout (s) of API calls. Not in the published file |
 | `connect_timeout` | `10` | Connect timeout (s), chunk `PUT`s included. Not in the published file |

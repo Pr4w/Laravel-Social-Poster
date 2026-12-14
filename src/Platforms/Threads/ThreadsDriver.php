@@ -1733,9 +1733,11 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, Su
     }
 
     /**
-     * Threads' documented video limits: MP4/MOV, H.264 or HEVC, 1 GB, up to 300s,
-     * at most 1920 horizontal pixels (width, not height), aspect ratio
-     * 0.01:1 to 10:1, 23 to 60 fps.
+     * Threads' video limits: MP4/MOV, 1 GB, up to 300s, aspect ratio 0.01:1 to
+     * 10:1, 23 to 60 fps. Meta documents H.264 or HEVC and 1920 horizontal
+     * pixels at most, but VP9 and AV1 videos and a 2160x3840 video were
+     * published live in December 2026: the codec is not checked, and the width
+     * (not the height) goes up to max_video_width, 3840 by default.
      */
     protected function videoRules(): VideoRules
     {
@@ -1744,9 +1746,8 @@ class ThreadsDriver extends AbstractPlatform implements SupportsFirstComment, Su
             maxSizeBytes: (int) $this->apiConfig('max_video_bytes', 1073741824),
             minDuration: (float) $this->apiConfig('min_video_duration', 1),
             maxDuration: (float) $this->apiConfig('max_video_duration', 300),
-            maxWidth: (int) $this->apiConfig('max_video_width', 1920),
+            maxWidth: (int) $this->apiConfig('max_video_width', 3840),
             aspectRatioRange: [0.01, 10.0],
-            codecs: ['h264', 'hevc'],
             minFrameRate: (float) $this->apiConfig('min_video_frame_rate', 23),
             maxFrameRate: (float) $this->apiConfig('max_video_frame_rate', 60),
         );
