@@ -4,15 +4,19 @@ namespace SocialPoster\Testing;
 
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Support\MessageBag;
+use InvalidArgumentException;
+use SocialPoster\Contracts\SupportsTaggableCheck;
 use SocialPoster\Events\PostFailed;
 use SocialPoster\Events\PostQueued;
 use SocialPoster\Exceptions\ValidationException;
 use SocialPoster\PostBuilder;
 use SocialPoster\Poster;
 use SocialPoster\SocialManager;
+use SocialPoster\ValueObjects\Media;
 use SocialPoster\ValueObjects\PostResult;
 use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\QueuedPost;
+use SocialPoster\ValueObjects\TaggableCheck;
 use SocialPoster\ValueObjects\ValidationResult;
 
 /**
@@ -105,6 +109,28 @@ class FakePostBuilder extends PostBuilder
         }
 
         return new QueuedPost($correlationId, $queued, $keys, [], $rejected);
+    }
+
+    /**
+     * No call: every account is taggable except those given to
+     * SocialPosterFake::refuseTagging() and strings that cannot be a
+     * username. The platform and the image are checked as for real (an
+     * InvalidArgumentException); credentials are not needed.
+     *
+     * @param  list<string>  $userTags
+     * @param  list<string>  $collaborators
+     */
+    public function checkTaggable(array $userTags = [], array $collaborators = [], Media|string|null $image = null): TaggableCheck
+    {
+        $platform = $this->taggableCheckPlatform();
+
+        if (! $this->manager->driver($platform->value) instanceof SupportsTaggableCheck) {
+            throw new InvalidArgumentException("checkTaggable(): {$platform->value} cannot check whether accounts can be tagged.");
+        }
+
+        $this->taggableCheckImage($platform, $image);
+
+        return $this->fake->checkTaggableFor($platform, array_values($userTags), array_values($collaborators));
     }
 
     /** @return array<string, PreparedPost> */

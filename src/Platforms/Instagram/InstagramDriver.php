@@ -17,6 +17,7 @@ use SocialPoster\Concerns\TalksToMetaGraph;
 use SocialPoster\Contracts\MediaGateway;
 use SocialPoster\Contracts\SupportsComments;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsTaggableCheck;
 use SocialPoster\Enums\FailureReason;
 use SocialPoster\Enums\Feature;
 use SocialPoster\Enums\Ingestion;
@@ -38,6 +39,7 @@ use SocialPoster\ValueObjects\PostResult;
 use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\Published;
 use SocialPoster\ValueObjects\PublishOutcome;
+use SocialPoster\ValueObjects\TaggableCheck;
 use Throwable;
 
 /**
@@ -72,7 +74,7 @@ use Throwable;
  * (api.instagram.not_ready_backoff) until the container's 24-hour lifetime runs
  * out; 2207008 retries the same container twice before re-creating it.
  */
-class InstagramDriver extends AbstractPlatform implements SupportsComments, SupportsFirstComment
+class InstagramDriver extends AbstractPlatform implements SupportsComments, SupportsFirstComment, SupportsTaggableCheck
 {
     use TalksToMetaGraph;
 
@@ -94,6 +96,11 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
 
     /** Creates of one container that may each drop newly refused accounts (api.instagram.drop_untaggable). */
     protected const UNTAGGABLE_ROUNDS = 5;
+
+    /** checkTaggable(): accounts per test container (Instagram's limits per media). */
+    protected const CHECK_USER_TAGS = 20;
+
+    protected const CHECK_COLLABORATORS = 3;
 
     /**
      * 2207008 on media_publish is temporary: Meta asks to retry the same
@@ -1984,6 +1991,195 @@ class InstagramDriver extends AbstractPlatform implements SupportsComments, Supp
             array_map(static fn ($item) => is_string($item) ? trim($item) : '', $values),
             static fn (string $item) => $item !== '',
         ));
+    }
+
+    // --- Checking accounts before publishing -----------------------------------------
+
+    /**
+     * Create test containers with the accounts as user tags and collaborators,
+     * never published (each expires after 24 hours). A 2207018 names the
+     * refused accounts: they are taken out and the create is sent again, until
+     * a container is created (every account left is taggable) or Meta names no
+     * account of the request (each is then checked on its own). A string that
+     * cannot be a username is refused without a call. Up to 20 user tags and 3
+     * collaborators per container. An account asked for in both roles is
+     * taggable once both were accepted.
+     *
+     * @param  list<string>  $userTags
+     * @param  list<string>  $collaborators
+     */
+    public function checkTaggable(PreparedPost $context, array $userTags, array $collaborators): TaggableCheck
+    {
+        [$tags, $invalidTags] = TaggableCheck::split($userTags);
+        [$collabs, $invalidCollabs] = TaggableCheck::split($collaborators);
+        $invalid = array_values(array_unique(array_merge($invalidTags, $invalidCollabs)));
+        $names = array_values(array_unique(array_merge($tags, $collabs)));
+
+        if ($names === []) {
+            return new TaggableCheck(Platform::Instagram, untaggable: $invalid);
+        }
+
+        try {
+            $this->assertCredentials($context);
+            $image = array_values($context->media())[0] ?? null;
+
+            if (! $image instanceof Media || $image->type !== MediaType::Image) {
+                throw new PermanentException('Checking accounts needs an image Instagram can download.', Platform::Instagram, FailureReason::Validation);
+            }
+
+            $url = $this->mediaUrl($this->transformMedia($context, $image));
+        } catch (Throwable $e) {
+            $error = $this->checkError($e);
+
+            return new TaggableCheck(Platform::Instagram, untaggable: $invalid, unknown: $names, reason: $error->reason, message: $error->getMessage(), error: $error);
+        }
+
+        $result = ['tags' => [], 'collabs' => [], 'untaggable' => [], 'containers' => 0, 'error' => null];
+        $containers = max((int) ceil(count($tags) / self::CHECK_USER_TAGS), (int) ceil(count($collabs) / self::CHECK_COLLABORATORS));
+
+        for ($i = 0; $i < $containers && $result['error'] === null; $i++) {
+            $this->checkBatch(
+                $context,
+                $url,
+                array_slice($tags, $i * self::CHECK_USER_TAGS, self::CHECK_USER_TAGS),
+                array_slice($collabs, $i * self::CHECK_COLLABORATORS, self::CHECK_COLLABORATORS),
+                $result,
+            );
+        }
+
+        $untaggable = array_values(array_unique(array_merge($invalid, $result['untaggable'])));
+        $taggable = [];
+        $unknown = [];
+
+        foreach ($names as $name) {
+            if (in_array($name, $untaggable, true)) {
+                continue;
+            }
+
+            $accepted = (! in_array($name, $tags, true) || in_array($name, $result['tags'], true))
+                && (! in_array($name, $collabs, true) || in_array($name, $result['collabs'], true));
+
+            if ($accepted) {
+                $taggable[] = $name;
+            } else {
+                $unknown[] = $name;
+            }
+        }
+
+        $error = $unknown === [] ? null : ($result['error'] ?? new PermanentException('Instagram did not settle every account.', Platform::Instagram, FailureReason::Unknown));
+
+        return new TaggableCheck(
+            Platform::Instagram,
+            $taggable,
+            $untaggable,
+            $unknown,
+            $error?->reason,
+            $error?->getMessage(),
+            $result['containers'],
+            $error,
+        );
+    }
+
+    /**
+     * One test container: create, take out the accounts a 2207018 names, and
+     * create again. Adds to $result (the accounts accepted per role, the
+     * refused ones, the containers made); a failure for another reason is
+     * kept in $result['error'] and ends the check.
+     *
+     * @param  list<string>  $tags
+     * @param  list<string>  $collabs
+     * @param  array{tags: list<string>, collabs: list<string>, untaggable: list<string>, containers: int, error: ?SocialPosterException}  $result
+     */
+    private function checkBatch(PreparedPost $context, string $url, array $tags, array $collabs, array &$result): void
+    {
+        while ($tags !== [] || $collabs !== []) {
+            $params = ['image_url' => $url];
+
+            if ($tags !== []) {
+                $params['user_tags'] = array_map(static fn (string $name) => ['username' => $name, 'x' => 0.5, 'y' => 0.5], $tags);
+            }
+
+            if ($collabs !== []) {
+                $params['collaborators'] = $collabs;
+            }
+
+            try {
+                $response = $this->http($context)->post($this->edge($context, '/media'), $params);
+            } catch (Throwable $e) {
+                // A dropped connection, or a request authorizer that failed.
+                $result['error'] = $this->checkError($e);
+
+                return;
+            }
+
+            if ($this->ok($response)) {
+                $id = $response->json('id');
+
+                if (! is_string($id) && ! is_int($id) || trim((string) $id) === '') {
+                    $result['error'] = new TemporaryException('Instagram answered the test container create without an id.', Platform::Instagram, FailureReason::ServerError);
+
+                    return;
+                }
+
+                $result['containers']++;
+                array_push($result['tags'], ...$tags);
+                array_push($result['collabs'], ...$collabs);
+
+                return;
+            }
+
+            $exception = $this->unloggedError($response, $context);
+
+            if ((int) ($exception->context['subcode'] ?? 0) !== 2207018) {
+                $this->reportError($response, $exception);
+                $result['error'] = $exception;
+
+                return;
+            }
+
+            $remaining = array_values(array_unique(array_merge($tags, $collabs)));
+            $named = array_map(fn ($name) => is_string($name) ? $this->normaliseUsername($name) : '', (array) ($exception->context['untaggable'] ?? []));
+            $named = array_values(array_intersect($remaining, $named));
+
+            if ($named === []) {
+                if (count($remaining) === 1) {
+                    $result['untaggable'][] = $remaining[0];
+
+                    return;
+                }
+
+                // Meta named no account of this request: check each on its own.
+                foreach ($remaining as $name) {
+                    if ($result['error'] !== null) {
+                        return;
+                    }
+
+                    $this->checkBatch($context, $url, in_array($name, $tags, true) ? [$name] : [], in_array($name, $collabs, true) ? [$name] : [], $result);
+                }
+
+                return;
+            }
+
+            array_push($result['untaggable'], ...$named);
+            $tags = array_values(array_diff($tags, $named));
+            $collabs = array_values(array_diff($collabs, $named));
+        }
+    }
+
+    /** A failure of the check as a package exception (kept as is when it already is one). */
+    private function checkError(Throwable $e): SocialPosterException
+    {
+        return match (true) {
+            $e instanceof SocialPosterException => $e,
+            $e instanceof ConnectionException => TemporaryException::connection(Platform::Instagram, $e),
+            default => new PermanentException(
+                'Checking the accounts failed: '.$e->getMessage(),
+                Platform::Instagram,
+                FailureReason::Unknown,
+                ['unexpected' => true, 'exception' => $e::class],
+                $e,
+            ),
+        };
     }
 
     // --- Accounts Instagram cannot tag (2207018) ------------------------------------

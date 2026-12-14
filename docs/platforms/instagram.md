@@ -531,9 +531,72 @@ published twice.
   - The result lists them in `PostResult::issues()` (`accounts_removed`).
   - A refusal that names no account, or only accounts the request does not tag, still fails the
     post.
-- **Checking first:** `business_discovery` cannot be used to check an account in advance. It only
-  finds professional accounts, answers "Cannot find User" (110 / 2207013) for a private account and a
-  missing one alike, and needs Facebook Login.
+- **Checking first:** use `checkTaggable()` (next section).
+
+### Checking accounts before publishing
+
+```php
+$check = SocialPoster::on('instagram')
+    ->using($credentials)
+    ->checkTaggable(
+        userTags: ['alice', 'bob'],
+        collaborators: ['partner'],
+        image: 'https://cdn.example.com/check.jpg', // or api.instagram.taggable_check_image
+    );
+
+$check->untaggable;  // ['bob']: private, or a wrong username
+$check->taggable;    // ['alice', 'partner']
+$check->conclusive;  // false when some accounts could not be checked ($unknown)
+$check->reason;      // ?FailureReason of what kept them from being checked
+```
+
+How it works:
+- The driver creates a test container (`POST /{account_id}/media`) with the image, the user tags
+  (each at x = y = 0.5) and the collaborators, and no caption. The container is never published and
+  expires after 24 hours.
+- A 2207018 names the refused accounts. They are taken out and the create is sent again, until a
+  container is created: every account left can be tagged. When Meta names no account of the
+  request, each account is checked on its own.
+- Up to 20 user tags and 3 collaborators go in one container; more accounts take more containers.
+  An account asked for in both roles is taggable once both were accepted.
+- A string that cannot be a username (letters, digits, `.` and `_`, 30 at most) is refused without
+  a call.
+- A create answered without a container id does not count: its accounts stay unknown.
+
+What it returns:
+- Usernames are lowercased, without `@`. `isTaggable('name')` answers `true`, `false` or `null`
+  (not checked).
+- A refused account is a result, never an exception. Any other failure leaves the accounts it kept
+  from being checked in `$unknown`, with `$reason`, `$message` and `$error` (the exception). The
+  accounts already settled stay settled. Such failures include a token, a limit, the network, an
+  image Instagram cannot fetch, missing credentials, a request authorizer or a resolver that throws.
+- Refusals are not logged. Other API errors are, as in a publish.
+- The credentials go through the `CredentialsResolver`, as in `postNow()`. A rejected token the
+  resolver may refresh is re-resolved once, and the accounts left are checked again.
+- The check's temporary media (a downloaded or converted image) is deleted when it ends.
+- No event fires and nothing is recorded.
+- Under `SocialPoster::fake()` no call is made. Every account is taggable except those given to
+  `refuseTagging()` and strings that cannot be a username. The platform and the image are checked as
+  for real. `taggableChecks()` and `assertCheckedTaggable()` read the checks made.
+
+Cost:
+- Each successful container counts against the 400 containers an account may create in 24 hours.
+  It does not count against the publishing limit.
+- Each create is one Graph call against the app's rate limit. A refused create makes no container.
+
+Not confirmed live:
+- Whether Meta checks the accounts before downloading the image. If the download fails first, the
+  accounts come back unknown.
+- Whether an account can be taggable but not invitable as a collaborator. Each list is sent in its
+  own parameter, but a refusal does not say which parameter it was for.
+- How Meta words a refusal naming several accounts. The parser reads comma, "and" and "or" lists,
+  and checks the accounts one by one when it finds none.
+
+`business_discovery` cannot do this check:
+- It only finds professional accounts, so a public personal account (which can be tagged) would look
+  refused.
+- It answers "Cannot find User" (110 / 2207013) for a private account and a missing one alike.
+- It needs Facebook Login.
 
 ### What `media_publish` answers lead to
 
@@ -661,6 +724,7 @@ What this means for your code:
 | `carousel_video_media_type` | `REELS` | `media_type` of carousel video children |
 | `check_quota` | `false` | Read `content_publishing_limit` before creating containers |
 | `drop_untaggable` | `false` | Publish without the accounts Instagram cannot tag (2207018) instead of failing |
+| `taggable_check_image` | `null` (env `SOCIAL_INSTAGRAM_TAGGABLE_CHECK_IMAGE`) | The image `checkTaggable()` uses when the call passes none |
 | `daily_limit_retry_after` | `86400` | `retry_after_hint` / `retry_at` of the daily limit (at least 60) |
 | `image_max_bytes` | `8388608` | Feed, carousel and story images |
 | `reel_max_bytes` | `314572800` | Reels and carousel videos |

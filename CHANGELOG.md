@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.6.0] - 2026-12-14
+
+### Added
+
+- `PostBuilder::checkTaggable(userTags:, collaborators:, image:)` returns a `TaggableCheck`: whether
+  Instagram can tag the accounts, checked before publishing.
+  - It creates test containers with the accounts and never publishes them. The refused accounts are
+    taken out until a container is created, and accounts are checked one by one when Meta names
+    none.
+  - The result has `taggable`, `untaggable`, `unknown`, `conclusive`, `reason`, `message`,
+    `containers`, `error` and `isTaggable()`. A refusal never throws; any other failure leaves the
+    accounts it kept from being checked in `unknown`.
+  - Credentials go through the `CredentialsResolver`. A rejected token that may be refreshed is
+    re-resolved once.
+  - The image defaults to `api.instagram.taggable_check_image`.
+  - Drivers opt in with `SupportsTaggableCheck`.
+  - Under `SocialPoster::fake()`: `refuseTagging()`, `taggableChecks()`, `assertCheckedTaggable()`.
+
 ## [1.5.0] - 2026-12-14
 
 ### Added
@@ -589,6 +607,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.6.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.0...v1.3.1

@@ -330,6 +330,9 @@ return [
             // names, removed from the collaborators and user tags, and list
             // them in PostResult::issues().
             'drop_untaggable' => false,
+            // The image checkTaggable() creates its test containers with, when
+            // the call passes none: a public JPEG Instagram can download.
+            'taggable_check_image' => env('SOCIAL_INSTAGRAM_TAGGABLE_CHECK_IMAGE'),
             // retry_after_hint / retry_at for the daily publishing limit.
             'daily_limit_retry_after' => 86400,
             // Size limits: image 8MB, Reel and carousel video 300MB, story video 100MB, Reel cover 8MB.

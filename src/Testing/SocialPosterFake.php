@@ -21,6 +21,7 @@ use SocialPoster\ValueObjects\Credentials;
 use SocialPoster\ValueObjects\PostResult;
 use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\SocialPost;
+use SocialPoster\ValueObjects\TaggableCheck;
 use SocialPoster\ValueObjects\ThreadReply;
 use SocialPoster\ValueObjects\ValidationResult;
 
@@ -48,6 +49,11 @@ use SocialPoster\ValueObjects\ValidationResult;
  * outcome's event.
  *
  * Assertion callbacks receive (PreparedPost $post, string $terminal).
+ *
+ * checkTaggable() makes no call either: every account is taggable, except
+ * those given to refuseTagging() and strings that cannot be a username. The
+ * platform and the image are checked as for real. taggableChecks() lists the
+ * checks made.
  */
 class SocialPosterFake extends Poster
 {
@@ -72,6 +78,12 @@ class SocialPosterFake extends Poster
     protected array $reconciled = [];
 
     protected int $sequence = 0;
+
+    /** @var list<string> Accounts checkTaggable() reports as untaggable. */
+    protected array $refusedTags = [];
+
+    /** @var list<array{platform: Platform, user_tags: list<string>, collaborators: list<string>, result: TaggableCheck}> */
+    protected array $taggableChecks = [];
 
     /** @param array<string, mixed> $config A fixed config('social'); empty reads it live. */
     public function __construct(?SocialManager $manager = null, ?Dispatcher $events = null, array $config = [])
@@ -154,6 +166,14 @@ class SocialPosterFake extends Poster
         return $this;
     }
 
+    /** checkTaggable() reports these accounts as untaggable (any platform); the others are taggable. */
+    public function refuseTagging(string ...$accounts): static
+    {
+        $this->refusedTags = array_values(array_unique(array_merge($this->refusedTags, TaggableCheck::usernames($accounts))));
+
+        return $this;
+    }
+
     /** Dispatch the package events the real terminals would (PostQueued, PostPublished, PostFailed...). */
     public function dispatchEvents(bool $dispatch = true): static
     {
@@ -202,7 +222,31 @@ class SocialPosterFake extends Poster
         return $this->recorded;
     }
 
+    /**
+     * The checkTaggable() calls made, in order.
+     *
+     * @return list<array{platform: Platform, user_tags: list<string>, collaborators: list<string>, result: TaggableCheck}>
+     */
+    public function taggableChecks(): array
+    {
+        return $this->taggableChecks;
+    }
+
     // --- Assertions ---------------------------------------------------------------
+
+    /**
+     * At least one checkTaggable() call was made (for which $callback, given
+     * the check's user tags, collaborators and result, returns true).
+     */
+    public function assertCheckedTaggable(?callable $callback = null): void
+    {
+        $matches = array_filter(
+            $this->taggableChecks,
+            static fn (array $check) => $callback === null || $callback($check['user_tags'], $check['collaborators'], $check['result']),
+        );
+
+        PHPUnit::assertNotEmpty($matches, 'The expected checkTaggable() call was not made.');
+    }
 
     public function assertPosted(Platform|string $platform, ?callable $callback = null): void
     {
@@ -378,6 +422,26 @@ class SocialPosterFake extends Poster
     }
 
     // --- Used by FakePostBuilder --------------------------------------------------
+
+    /**
+     * @internal The scripted result of one checkTaggable(), recorded.
+     *
+     * @param  list<string>  $userTags
+     * @param  list<string>  $collaborators
+     */
+    public function checkTaggableFor(Platform $platform, array $userTags, array $collaborators): TaggableCheck
+    {
+        $tags = TaggableCheck::usernames($userTags);
+        $collabs = TaggableCheck::usernames($collaborators);
+        $names = array_values(array_unique(array_merge($tags, $collabs)));
+        [, $invalid] = TaggableCheck::split($names);
+        $untaggable = array_values(array_filter($names, fn (string $name) => in_array($name, $invalid, true) || in_array($name, $this->refusedTags, true)));
+
+        $result = new TaggableCheck($platform, array_values(array_diff($names, $untaggable)), $untaggable);
+        $this->taggableChecks[] = ['platform' => $platform, 'user_tags' => $tags, 'collaborators' => $collabs, 'result' => $result];
+
+        return $result;
+    }
 
     /** @internal */
     public function validationErrorsFor(Platform $platform): MessageBag

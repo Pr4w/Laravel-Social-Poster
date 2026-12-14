@@ -974,6 +974,19 @@ item.
   taken out of the collaborators and the user tags, the container is created again, and
   `PostResult::issues()` lists them (`accounts_removed`). An account Meta names that the request
   does not tag, or a refusal that names no account, still fails the post.
+- **To check before publishing**, when the user schedules the post:
+
+  ```php
+  $check = SocialPoster::on('instagram')->using($credentials)
+      ->checkTaggable(userTags: ['alice'], collaborators: ['partner'], image: $publicJpegUrl);
+
+  $check->untaggable;  // refused accounts
+  $check->conclusive;  // false when some could not be checked ($unknown, $reason)
+  ```
+
+  It creates test containers that are never published. The
+  [Instagram guide](docs/platforms/instagram.md#checking-accounts-before-publishing) covers the cost
+  and the limits.
 
 ## Testing your application
 
@@ -1003,10 +1016,12 @@ $fake->assertPostedTimes('instagram', 1);
 
 Assertions: `assertPosted`, `assertPostedTimes`, `assertNotPosted`, `assertNothingPosted`,
 `assertQueued`, `assertPostedNow`, `assertValidated`, `assertCommented`, `assertThreaded`,
-`assertReconciled`.
-Queries: `posted()`, `queued()`, `postedNow()`, `validated()`, `recorded()`. Unscripted platforms
-succeed with a generated id (`fake-<platform>-<n>`). Callbacks receive
+`assertReconciled`, `assertCheckedTaggable`.
+Queries: `posted()`, `queued()`, `postedNow()`, `validated()`, `recorded()`, `taggableChecks()`.
+Unscripted platforms succeed with a generated id (`fake-<platform>-<n>`). Callbacks receive
 `(PreparedPost $post, string $terminal)`. Events are only dispatched after `dispatchEvents()`.
+`checkTaggable()` makes no call: every account is taggable except those given to
+`refuseTagging()`.
 
 ## Configuration
 

@@ -27,9 +27,11 @@ use SocialPoster\Contracts\PlatformOptions;
 use SocialPoster\Contracts\SocialPlatform;
 use SocialPoster\Contracts\SupportsComments;
 use SocialPoster\Contracts\SupportsFirstComment;
+use SocialPoster\Contracts\SupportsTaggableCheck;
 use SocialPoster\Contracts\SupportsThreadMedia;
 use SocialPoster\Contracts\SupportsThreads;
 use SocialPoster\Enums\FailureReason;
+use SocialPoster\Enums\MediaType;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Events\CommentFailed;
 use SocialPoster\Events\CommentSkipped;
@@ -62,6 +64,7 @@ use SocialPoster\ValueObjects\PreparedPost;
 use SocialPoster\ValueObjects\Published;
 use SocialPoster\ValueObjects\QueuedPost;
 use SocialPoster\ValueObjects\SocialPost;
+use SocialPoster\ValueObjects\TaggableCheck;
 use SocialPoster\ValueObjects\ThreadReply;
 use SocialPoster\ValueObjects\ValidationResult;
 use Throwable;
@@ -471,6 +474,157 @@ class PostBuilder
         }
 
         return $results;
+    }
+
+    /**
+     * Check, before publishing, whether the platform can tag these accounts:
+     * people tagged on the media ($userTags) and collaborators. Instagram only
+     * for now: it creates test containers that are never published.
+     *
+     * Needs exactly one platform, and an image the platform can download:
+     * $image, else config('social.api.<platform>.taggable_check_image'). The
+     * credentials are ->using()'s (or the configured ones), through the bound
+     * CredentialsResolver as in postNow(): a rejected token that may be
+     * refreshed is re-resolved once, and the accounts left are checked again.
+     * Nothing is published, nothing is recorded and no event fires.
+     *
+     * A refused account is in TaggableCheck::$untaggable. Any other failure (a
+     * token, a limit, the network, the image, the credentials) leaves the
+     * accounts it kept from being checked in $unknown, with its reason: this
+     * never throws for them.
+     *
+     * @param  list<string>  $userTags
+     * @param  list<string>  $collaborators
+     *
+     * @throws InvalidArgumentException Not exactly one platform, a platform that cannot check, or no image.
+     * @throws PermanentException No platform selected and no social.default.
+     */
+    public function checkTaggable(array $userTags = [], array $collaborators = [], Media|string|null $image = null): TaggableCheck
+    {
+        $platform = $this->taggableCheckPlatform();
+        $driver = $this->manager->driver($platform->value);
+
+        if (! $driver instanceof SupportsTaggableCheck) {
+            throw new InvalidArgumentException("checkTaggable(): {$platform->value} cannot check whether accounts can be tagged.");
+        }
+
+        $image = $this->taggableCheckImage($platform, $image);
+        [$tags] = TaggableCheck::split($userTags);
+        [$collabs] = TaggableCheck::split($collaborators);
+        $invalid = array_values(array_unique(array_merge(TaggableCheck::split($userTags)[1], TaggableCheck::split($collaborators)[1])));
+
+        if ($tags === [] && $collabs === []) {
+            return new TaggableCheck($platform, untaggable: $invalid);
+        }
+
+        $names = array_values(array_unique(array_merge($tags, $collabs)));
+
+        try {
+            $dispatched = $this->credentialsFor($platform, true);
+            $check = $this->checkWith($driver, $platform, $dispatched, $image, $tags, $collabs);
+
+            // A token the resolver may refresh: once more, for the accounts left.
+            if ($check->unknown !== [] && $check->error instanceof TemporaryException && ! empty($check->error->context['reresolve'])) {
+                try {
+                    $again = $this->checkWith(
+                        $driver,
+                        $platform,
+                        $dispatched,
+                        $image,
+                        array_values(array_intersect($tags, $check->unknown)),
+                        array_values(array_intersect($collabs, $check->unknown)),
+                    );
+                } catch (Throwable $e) {
+                    // The accounts the first run settled stay settled.
+                    $failure = $this->asPackageException($e, $platform, 'account check failed');
+                    $again = new TaggableCheck($platform, unknown: $check->unknown, reason: $failure->reason, message: $failure->getMessage(), error: $failure);
+                }
+
+                $error = $again->error instanceof TemporaryException && ! empty($again->error->context['reresolve'])
+                    ? $this->rejected($again->error, $platform)
+                    : $again->error;
+
+                $check = new TaggableCheck(
+                    $platform,
+                    array_values(array_unique(array_merge($check->taggable, $again->taggable))),
+                    array_values(array_unique(array_merge($check->untaggable, $again->untaggable))),
+                    $again->unknown,
+                    $again->unknown === [] ? null : $error?->reason,
+                    $again->unknown === [] ? null : $error?->getMessage(),
+                    $check->containers + $again->containers,
+                    $again->unknown === [] ? null : $error,
+                );
+            }
+        } catch (Throwable $e) {
+            $error = $this->asPackageException($e, $platform, 'account check failed');
+
+            return new TaggableCheck($platform, untaggable: $invalid, unknown: $names, reason: $error->reason, message: $error->getMessage(), error: $error);
+        } finally {
+            $this->cleanupMedia([]);
+        }
+
+        if ($invalid === []) {
+            return $check;
+        }
+
+        return new TaggableCheck(
+            $platform,
+            $check->taggable,
+            array_values(array_unique(array_merge($invalid, $check->untaggable))),
+            $check->unknown,
+            $check->reason,
+            $check->message,
+            $check->containers,
+            $check->error,
+        );
+    }
+
+    /**
+     * One run of the driver's check, with freshly resolved credentials.
+     *
+     * @param  list<string>  $tags
+     * @param  list<string>  $collabs
+     */
+    protected function checkWith(SupportsTaggableCheck $driver, Platform $platform, Credentials $dispatched, Media $image, array $tags, array $collabs): TaggableCheck
+    {
+        $credentials = $this->resolveCredentials($platform, $dispatched, $this->metadata);
+        $context = new PreparedPost($platform, new SocialPost(media: [$image], metadata: $this->metadata), $credentials);
+
+        return $driver->checkTaggable($context, $tags, $collabs);
+    }
+
+    /**
+     * The single platform checkTaggable() checks, whose driver can.
+     *
+     * @throws InvalidArgumentException
+     */
+    protected function taggableCheckPlatform(): Platform
+    {
+        $targets = $this->targets();
+
+        if (count($targets) !== 1) {
+            throw new InvalidArgumentException("checkTaggable() checks one platform at a time: ->on('instagram').");
+        }
+
+        return $targets[0];
+    }
+
+    /**
+     * The image to check with: the one given (a URL or path is guessed by its
+     * extension), else the configured one. Must be an image.
+     *
+     * @throws InvalidArgumentException
+     */
+    protected function taggableCheckImage(Platform $platform, Media|string|null $image): Media
+    {
+        $image ??= $this->config['api'][$platform->value]['taggable_check_image'] ?? null;
+        $image = is_string($image) && trim($image) !== '' ? Media::guess(trim($image)) : $image;
+
+        if (! $image instanceof Media || $image->type !== MediaType::Image) {
+            throw new InvalidArgumentException("checkTaggable() needs an image {$platform->value} can download: pass image: or set social.api.{$platform->value}.taggable_check_image.");
+        }
+
+        return $image;
     }
 
     /**

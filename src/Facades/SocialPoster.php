@@ -31,7 +31,11 @@ use SocialPoster\Testing\SocialPosterFake;
  * @method static void assertPostedNow(\SocialPoster\Enums\Platform|string $platform, callable|null $callback = null)
  * @method static void assertValidated(\SocialPoster\Enums\Platform|string|null $platform = null, callable|null $callback = null)
  * @method static void assertCommented(\SocialPoster\Enums\Platform|string $platform, string|callable|null $comment = null)
+ * @method static void assertThreaded(\SocialPoster\Enums\Platform|string $platform, array<int, string|\SocialPoster\ValueObjects\ThreadReply>|callable|null $replies = null)
  * @method static void assertReconciled(string|null $key = null)
+ * @method static \SocialPoster\Testing\SocialPosterFake refuseTagging(string ...$accounts)
+ * @method static list<array{platform: \SocialPoster\Enums\Platform, user_tags: list<string>, collaborators: list<string>, result: \SocialPoster\ValueObjects\TaggableCheck}> taggableChecks()
+ * @method static void assertCheckedTaggable(callable|null $callback = null)
  *
  * The scripting and assert* methods exist only after SocialPoster::fake().
  *
