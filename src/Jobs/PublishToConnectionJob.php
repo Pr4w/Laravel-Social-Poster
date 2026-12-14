@@ -19,6 +19,7 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Jobs\FakeJob;
 use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
@@ -50,6 +51,7 @@ use SocialPoster\Exceptions\PermanentException;
 use SocialPoster\Exceptions\SocialPosterException;
 use SocialPoster\Exceptions\TemporaryException;
 use SocialPoster\Exceptions\ValidationException;
+use SocialPoster\Gateways\MediaPins;
 use SocialPoster\Idempotency\KeyCollisionException;
 use SocialPoster\Platforms\AbstractPlatform;
 use SocialPoster\Resolvers\IdentityCredentialsResolver;
@@ -140,6 +142,9 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
     /** Ceiling for a single retry delay taken from a platform's Retry-After. */
     public const MAX_RETRY_DELAY = 3600;
 
+    /** Ceiling for the wait before the repeat of a create that may have gone out, in a retry window. */
+    public const RECOVERY_RETRY_DELAY = 900;
+
     public int $tries = 5;
 
     /** Floor of the poll cap; the effective cap is derived from the deadline. */
@@ -214,6 +219,30 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
      * builder validates replies itself, so its jobs skip.
      */
     public ?bool $skipThreadValidation = null;
+
+    /**
+     * The end of this publish's retry window (unix time). Until then a
+     * temporary failure of the 'retry' category is tried again on
+     * social.backoff's schedule (its last value repeating), whatever
+     * social.tries says; social.tries still counts every other temporary
+     * failure. Set by ->retryUntil(), else at the first run from
+     * social.retry_for; null without either, as before 1.4. Not named
+     * retryUntil: Laravel reads a job property of that name as the job's
+     * expiry, and would fail the publish's later steps once it passed.
+     */
+    public ?int $retryDeadline = null;
+
+    /**
+     * The copies of this chain's remote media (MediaPins::pin(): source =>
+     * copy), made at its fresh step and carried by every later one, which
+     * rebuilds the post from them without touching the disk.
+     *
+     * @var array<string, array{disk?: string, path?: string, url?: string}>
+     */
+    public array $pinnedMedia = [];
+
+    /** Retries of this step the window scheduled; social.tries counts the others (attemptNumber() minus these). */
+    public int $windowRetries = 0;
 
     /** Do not run the driver before this unix time (waits longer than one queue delay). */
     public ?int $notBefore = null;
@@ -627,13 +656,16 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
 
             $state = $this->resumeState($store, $atomic, $key);
             $this->run['state'] = $state;
+            // After the store's copy of the window (a takeover keeps it).
+            $this->retryDeadline ??= static::retryForDeadline();
             $this->run['commit'] = $state !== null && $this->commits;
 
             $this->assertNotExpired();
 
             $credentials = $this->resolveCredentials();
             $this->run['credentials'] = $credentials;
-            $prepared = new PreparedPost($this->platform, $this->post, $credentials);
+            $this->run['post'] = $this->postForRun($key, $state);
+            $prepared = new PreparedPost($this->platform, $this->run['post'], $credentials);
 
             if ($state === null && ! $this->skipValidation) {
                 $errors = $driver->validate($prepared);
@@ -641,6 +673,8 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
                 if ($errors->isNotEmpty()) {
                     throw ValidationException::fromMessageBag($this->platform, $errors);
                 }
+
+                $this->run['validated'] = true;
             }
 
             if ($this->run['commit']) {
@@ -806,7 +840,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
         $this->run['credentials'] = $credentials;
 
         try {
-            return $this->invokeDriver($driver, new PreparedPost($this->platform, $this->post, $credentials), $state);
+            return $this->invokeDriver($driver, new PreparedPost($this->platform, $this->runPost(), $credentials), $state);
         } catch (TemporaryException $again) {
             if (($again->context['reresolve'] ?? false) === true) {
                 throw $this->rejected($again);
@@ -949,6 +983,8 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
             '_retries_base' => $this->priorRetries ?: null,
             '_step' => $step ?? $this->pollCount,
             '_chain' => $this->ownerToken(),
+            '_retry_until' => $this->retryDeadline,
+            '_pins' => $this->pinnedMedia !== [] ? $this->pinnedMedia : null,
         ], static fn ($value) => $value !== null);
     }
 
@@ -978,6 +1014,12 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
         $this->committed = $this->committed || (bool) ($stored['_committed'] ?? false);
         $this->deadline ??= is_numeric($stored['_deadline'] ?? null) ? (int) $stored['_deadline'] : null;
         $this->startedAt ??= is_numeric($stored[Pending::STARTED_AT] ?? null) ? (int) $stored[Pending::STARTED_AT] : null;
+        $this->retryDeadline ??= is_numeric($stored['_retry_until'] ?? null) ? (int) $stored['_retry_until'] : null;
+
+        if ($this->pinnedMedia === [] && is_array($stored['_pins'] ?? null)) {
+            $this->pinnedMedia = $stored['_pins'];
+        }
+
         $this->restoreCounts($stored);
 
         return Pending::withoutReservedKeys($stored);
@@ -1282,6 +1324,77 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
     }
 
     /**
+     * The end of the window a social.retry_for publish is retried within,
+     * counted from now (its first run); null when social.retry_for is not set.
+     */
+    public static function retryForDeadline(): ?int
+    {
+        $seconds = static::config()('social.retry_for');
+
+        return is_numeric($seconds) && (int) $seconds > 0 ? Carbon::now()->getTimestamp() + (int) $seconds : null;
+    }
+
+    /**
+     * The window that bounds the retries of $e, or null when social.tries
+     * does: no window, a queue that cannot delay, a failure outside the
+     * 'retry' category (one that may have published is 'verify'), or the
+     * repeat of a create that may have gone out ($recovering, commitSent),
+     * whose lookup must run soon after it, not hours later.
+     */
+    protected function retryWindowFor(TemporaryException $e, bool $recovering): ?int
+    {
+        if ($this->retryDeadline === null || $this->cannotRelease() || $recovering || $this->commitSent) {
+            return null;
+        }
+
+        return ($e->errorSummary()['category'] ?? null) === 'retry' ? $this->retryDeadline : null;
+    }
+
+    /**
+     * The post this run publishes: the dispatched one, with its remote media
+     * (and its thread replies') replaced by the copies kept for the retry
+     * window (MediaPins). The fresh step of a chain with a window still to
+     * come makes them; later steps rebuild the post from the carried map.
+     * A chain that started elsewhere (a postNow() hand-off) has none and
+     * keeps the media it began with, since a later step may resume an
+     * upload of them.
+     *
+     * @param  array<string, mixed>|null  $state
+     */
+    protected function postForRun(string $key, ?array $state): SocialPost
+    {
+        if ($state === null && $this->retryDeadline !== null && $this->retryDeadline > $this->now()) {
+            $pins = $this->mediaPins();
+
+            if ($pins !== null) {
+                $this->pinnedMedia = $pins->pin($this->post, $key, $this->retryDeadline);
+            }
+        }
+
+        return MediaPins::apply($this->post, $this->pinnedMedia);
+    }
+
+    /** The post of this run (postForRun()), else the dispatched one with the carried copies. */
+    protected function runPost(): SocialPost
+    {
+        $post = is_array($this->run) ? ($this->run['post'] ?? null) : null;
+
+        return $post instanceof SocialPost ? $post : MediaPins::apply($this->post, $this->pinnedMedia);
+    }
+
+    /** The kept copies of the configured gateway, or null when media are not pinned. */
+    protected function mediaPins(): ?MediaPins
+    {
+        try {
+            $gateway = Container::getInstance()->make(MediaGateway::class);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return $gateway instanceof MediaGateway ? MediaPins::forGateway($gateway) : null;
+    }
+
+    /**
      * Retry, restart or fail on a TemporaryException. Commit phases are never
      * release()d: the retry is a fresh continuation whose `_recovering` says
      * exactly whether this failure may have created the post.
@@ -1318,19 +1431,53 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
         $attempt = $this->attemptNumber();
         $ambiguous = ($this->run['sent'] ?? false) && $this->isAmbiguous($e);
         $recovering = $this->recovering || ($commit && $ambiguous);
+        $window = $this->retryWindowFor($e, $recovering);
+        $byWindow = false;
+        $windowPassed = false;
 
-        if ($attempt >= $this->tries || $this->cannotRelease()) {
+        if ($window !== null) {
+            // The longer of the platform's Retry-After (however long: the
+            // window bounds it) and the schedule, so a Retry-After of 0 or 1
+            // never turns the window into a tight loop.
+            $delay = max(max(0, (int) ($e->retryAfter ?? 0)), $this->backoffFor($attempt));
+            $byWindow = $this->now() + $delay <= $window;
+            // A step that retried through the window ends with it; one whose
+            // failures start after it (a status poll of a post created near the
+            // end) keeps social.tries, as without a window.
+            $windowPassed = ! $byWindow && $this->windowRetries > 0;
+        }
+
+        if ($byWindow || $windowPassed) {
+            $exhausted = $windowPassed;
+        } else {
+            // social.tries counts the retries the window did not schedule.
+            $counted = max(1, $attempt - $this->windowRetries);
+            $delay = $e->retryAfter !== null
+                ? min(max(0, $e->retryAfter), static::MAX_RETRY_DELAY)
+                : $this->backoffFor($counted);
+
+            if ($this->retryDeadline !== null && ($recovering || $this->commitSent || $e->possiblyPublished())) {
+                // The lookup of a create that may have gone out runs soon after
+                // it, never after a window-length wait (the day's schedule).
+                $delay = min($delay, static::RECOVERY_RETRY_DELAY);
+            }
+
+            $exhausted = $counted >= $this->tries || $this->cannotRelease();
+        }
+
+        if ($exhausted) {
             $explicit = array_key_exists('possibly_published', $e->context);
             $possibly = $explicit ? $e->possiblyPublished() : ($this->committed || ($commit && ($recovering || $this->commitSent)));
+
+            if ($windowPassed) {
+                // The next try would come after the window: the failure stays the platform's, with the reason it gave.
+                $e->addContext(['retry_until' => gmdate(DATE_ATOM, (int) $window), 'retry_window_passed' => true]);
+            }
 
             $this->finish($e, $possibly, $this->run['state'] ?? null, true);
 
             return;
         }
-
-        $delay = $e->retryAfter !== null
-            ? min(max(0, $e->retryAfter), static::MAX_RETRY_DELAY)
-            : $this->backoffFor($attempt);
 
         $this->retrying(new PostRetrying(
             $this->platform,
@@ -1341,9 +1488,28 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
             $this->correlationId,
             $this->retriesSoFar() + 1,
             $this->restarts,
+            $byWindow ? Carbon::createFromTimestamp((int) $window) : null,
         ));
 
         $state = $this->run['state'] ?? null;
+        // In a window chain each retry is a continuation, which carries the
+        // window and the copies (a release() would re-run the payload as
+        // dispatched). Its clock moves on by the wait, so the wait is not
+        // charged to the processing deadline; a publish with nothing on the
+        // platform yet starts a fresh clock. Not before 1.4's window: there the
+        // payload is released as it always was.
+        $chain = [];
+
+        if ($this->retryDeadline !== null) {
+            $step = $commit ? $state : ($this->run['state'] ?? $this->state);
+            $chain = ['windowRetries' => $this->windowRetries + ($byWindow ? 1 : 0)]
+                + ($step === null && ! $this->committed
+                    ? ['startedAt' => null, 'deadline' => null]
+                    : ['startedAt' => $this->startedAt !== null ? $this->startedAt + $delay : null]);
+
+            // The chain keeps its claim on the key over the wait, as a processing wait does.
+            $this->renewLease($delay);
+        }
 
         if ($commit && $state !== null && ! $recovering && $idempotency instanceof AtomicIdempotencyStore) {
             // The create provably did not happen: reopen the record as pending,
@@ -1362,7 +1528,23 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
                 'recovering' => $recovering,
                 'commits' => true,
                 'committingSince' => $this->committingSince,
-            ]), $delay);
+            ] + $chain), $delay);
+
+            return;
+        }
+
+        if ($this->retryDeadline !== null) {
+            // The step as dispatched (a failure before the state was read
+            // keeps the payload's), as release() would run it again. Waits
+            // past social.max_recheck_after are chained (notBefore).
+            $step = $this->run['state'] ?? $this->state;
+
+            $this->dispatchNext($this->replicate([
+                'state' => $step,
+                'retries' => $attempt,
+                'recovering' => $recovering,
+                'skipValidation' => $this->skipValidation || (bool) ($this->run['validated'] ?? false) || $step !== null,
+            ] + $chain), $delay);
 
             return;
         }
@@ -1429,6 +1611,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
             $this->correlationId,
             $this->retriesSoFar() + 1,
             $restarts,
+            $this->retryDeadline !== null && $this->retryDeadline > $this->now() ? Carbon::createFromTimestamp($this->retryDeadline) : null,
         ));
 
         $this->dispatchNext($this->replicate([
@@ -2035,10 +2218,11 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
 
         // A reply with media is published as a post is (PublishThreadReplyJob).
         try {
+            // The post as this run published it: its replies' media use the kept copies.
             $job = ThreadChain::job(
                 $driver,
                 $this->platform,
-                $this->post,
+                $this->runPost(),
                 $this->credentials,
                 $parent,
                 $key,
@@ -2046,6 +2230,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
                 $position,
                 $postId,
                 $this->skipThreadValidation ?? $this->skipValidation,
+                $this->retryDeadline,
             );
         } catch (Throwable $e) {
             $this->reportQuietly($e);
@@ -2139,6 +2324,7 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
             'recovering' => $this->recovering,
             'committingSince' => $this->committingSince,
             'commitSent' => $this->commitSent,
+            'windowRetries' => null,
         ];
 
         $int = static fn (mixed $value): ?int => is_numeric($value) ? (int) $value : null;
@@ -2157,6 +2343,10 @@ class PublishToConnectionJob implements ShouldBeUniqueUntilProcessing, ShouldQue
 
         $next->owner = $this->ownerToken();
         $next->skipThreadValidation = $this->skipThreadValidation ?? $this->skipValidation;
+        $next->retryDeadline = $this->retryDeadline;
+        $next->pinnedMedia = $this->pinnedMedia;
+        // A step's own count: a new step (retries 0) starts afresh.
+        $next->windowRetries = is_int($o['windowRetries'] ?? null) ? $o['windowRetries'] : ((int) $o['retries'] === 0 ? 0 : $this->windowRetries);
         $next->commits = (bool) $o['commits'];
         $next->committed = (bool) $o['committed'];
         $next->deadline = $int($o['deadline']);

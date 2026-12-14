@@ -132,6 +132,8 @@ class PostBuilder
     /** Unix time after which the post must not be created. */
     protected ?int $notAfter = null;
 
+    protected ?int $retryUntil = null;
+
     protected bool $bestEffort = false;
 
     /** postNow(): add the first comment in-process instead of queueing it; null: config. */
@@ -402,6 +404,25 @@ class PostBuilder
     public function notAfter(DateTimeInterface|int|null $moment): static
     {
         $this->notAfter = $moment instanceof DateTimeInterface ? $moment->getTimestamp() : $moment;
+
+        return $this;
+    }
+
+    /**
+     * Retry a passing failure (the 'retry' category: rate limits, 5xx,
+     * timeouts, network errors) until this moment, on social.backoff's
+     * schedule, instead of social.retry_for's window (or social.tries'
+     * count). Past it the publish fails with the platform's reason, context
+     * retry_window_passed. For a post whose time matters (a promotion, an
+     * event); notAfter() still refuses to create it late. A moment, not a
+     * duration: one already past means no window (social.tries counts).
+     * Queued publishes only: postNow() keeps its in-process retries, and its
+     * hand-off to the queue keeps this moment. Null goes back to
+     * social.retry_for.
+     */
+    public function retryUntil(DateTimeInterface|int|null $moment): static
+    {
+        $this->retryUntil = $moment instanceof DateTimeInterface ? $moment->getTimestamp() : $moment;
 
         return $this;
     }
@@ -1116,6 +1137,8 @@ class PostBuilder
             $this->notAfter,
         );
 
+        $job->retryDeadline = $this->retryUntil;
+
         $connection = $this->config['connection'] ?? null;
         $queue = $this->config['queue'] ?? null;
 
@@ -1674,6 +1697,8 @@ class PostBuilder
         $job->restarts = $restarts;
         $job->priorRetries = $retries;
         $job->commitSent = $possiblySent;
+        // The window counts from the publish's start, here in-process.
+        $job->retryDeadline ??= ($window = $this->setting('retry_for', 0)) > 0 ? $startedAt + $window : null;
 
         if ($committed || $possiblySent) {
             // The platform has the post whatever the app's transaction does:
@@ -2076,6 +2101,7 @@ class PostBuilder
                 $position,
                 $postId,
                 true,
+                $this->retryUntil,
             );
         } catch (Throwable $e) {
             $this->reportQuietly($e);

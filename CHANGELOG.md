@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade steps are in
 [UPGRADE.md](UPGRADE.md).
 
+## [1.4.0] - 2026-12-14
+
+### Added
+
+- A retry window: `social.retry_for` (seconds, off by default) and `->retryUntil(DateTimeInterface)`
+  per post. A temporary failure of the `retry` category (rate limits, 5xx, timeouts, network errors)
+  is retried on `social.backoff`'s schedule until the window ends, instead of `social.tries` times.
+  - Each wait is the longer of the platform's `Retry-After` (beyond `MAX_RETRY_DELAY` too) and the
+    schedule. The chain keeps its claim on the key over the wait, and the wait is not charged to the
+    processing deadline.
+  - A step that retried through the window then fails with the platform's reason, with context
+    `retry_window_passed` and `retry_until`. A step whose failures start after the window keeps
+    `social.tries`.
+  - These keep `social.tries`, counted apart from the window's retries: other categories, a failure
+    that may have published, and the repeat of a create whose answer was lost. That repeat is never
+    delayed by more than `RECOVERY_RETRY_DELAY` (900 s).
+  - Each window retry is a continuation that carries the window. Waits longer than
+    `social.max_recheck_after` are chained, which is how SQS's 15-minute limit is met.
+  - A reply with media gets the post's window.
+- `PostRetrying::$retryUntil`, the end of the window.
+- Remote media kept for the window (`MediaPins`). With a window, each remote media of the publish is
+  copied once at its fresh step to `social.media.pin_disk`, by default FilesystemMediaGateway's
+  rehost disk. That includes a video's remote thumbnail and the media of its thread replies.
+  - Copies are written under a temporary name and moved into place once their size matches. The job
+    carries the map of copies, so later steps rebuild the post without touching the disk.
+  - Every later try, restart, continuation and reply uses the copy: a signed URL that expires within
+    the hour is fetched once.
+  - A media that cannot be copied keeps its source, as without a window. That covers a failed download
+    or write, a disk without absolute URLs, `rehost = never`, and a gateway that cannot serve disk
+    media.
+  - `social-poster:prune-temp` deletes the copies a day after the window ends (`--skip-pinned` to
+    leave them). `social.media.pin = false` turns it off.
+- Boot warnings when `retry_for` is not shorter than `idempotency_ttl`, and when copies cannot be
+  made for the bound gateway. `FilesystemMediaGateway::mediaExtensions()`.
+
+### Changed
+
+- Without `retry_for` or `->retryUntil()`, nothing changes: retries are counted by `social.tries` and
+  `release()`d as before.
+
 ## [1.3.1] - 2026-12-07
 
 ### Fixed
@@ -531,6 +571,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Upgrade s
   correlation metadata.
 - `LocalMediaGateway`, `FFProbeInspector`, typed platform options and the `extra` passthrough.
 
+[1.4.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Pr4w/Laravel-Social-Poster/compare/v1.1.10...v1.2.0

@@ -11,7 +11,8 @@ use SocialPoster\Enums\Platform;
  * restart of the publish from scratch (errorSummary context 'restart'); the
  * publish will try again by itself, on the queue or in postNow(). Lets an app
  * tell its user "we will try again automatically" instead of staying silent
- * until the final PostPublished or PostFailed. $retries numbers the tries of
+ * until the final PostPublished or PostFailed ("we try again at 14:00, until
+ * tomorrow 9:00": $nextRetryAt, $retryUntil). $retries numbers the tries of
  * the whole publish; $attempt only those of the current step.
  *
  * It carries the error as a plain array (SocialPosterException::errorSummary()),
@@ -32,6 +33,9 @@ class PostRetrying
      *                        restarts: the next run is attempt $retries + 1 of the publish.
      * @param  int  $restarts  Times this publish started over from scratch so far, this one included
      *                         when it is a restart (errorSummary context 'restart').
+     * @param  DateTimeInterface|string|null  $retryUntil  When the publish stops retrying: the end of its retry
+     *                                                     window (social.retry_for, ->retryUntil()). Null when
+     *                                                     social.tries bounds this retry instead.
      */
     public function __construct(
         public readonly Platform $platform,
@@ -42,6 +46,7 @@ class PostRetrying
         public readonly ?string $correlationId = null,
         public readonly int $retries = 0,
         public readonly int $restarts = 0,
+        public readonly DateTimeInterface|string|null $retryUntil = null,
     ) {}
 
     /** @return array<string, mixed> */

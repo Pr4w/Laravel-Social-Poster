@@ -66,6 +66,9 @@ class AddThreadReplyJob extends AddFirstCommentJob
     /** The post was dispatched without validation (withoutValidation()): so is a later reply with media. */
     public bool $skipReplyValidation = false;
 
+    /** The post's retry window (unix time), handed on to a later reply with media; null without one. */
+    public ?int $retryDeadline = null;
+
     /**
      * @param  string  $parentId  What this reply answers: the post for the first reply, the previous reply after that.
      * @param  array<string, mixed>  $metadata
@@ -264,6 +267,7 @@ class AddThreadReplyJob extends AddFirstCommentJob
             $inline ?? $this->job === null,
             ! $this->job instanceof SyncJob,
             $events,
+            $this->retryDeadline,
         );
     }
 

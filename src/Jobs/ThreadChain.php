@@ -60,6 +60,7 @@ final class ThreadChain
         int $position,
         string $rootPostId,
         bool $skipValidation = false,
+        ?int $retryDeadline = null,
     ): AddThreadReplyJob|PublishThreadReplyJob {
         $reply = $root->threadReplies()[$position - 1] ?? new ThreadReply;
         $parentId = trim((string) $parent->platformPostId);
@@ -67,6 +68,7 @@ final class ThreadChain
         if (! $reply->hasMedia()) {
             $job = new AddThreadReplyJob($platform, $parentId, $reply->text, $credentials, $root->metadata, $root, $parent, $key, $correlationId, $position, $rootPostId);
             $job->skipReplyValidation = $skipValidation;
+            $job->retryDeadline = $retryDeadline;
 
             return $job;
         }
@@ -94,6 +96,7 @@ final class ThreadChain
             $parentId,
             $skipValidation,
             $parent,
+            $retryDeadline,
         );
     }
 
@@ -137,6 +140,7 @@ final class ThreadChain
         bool $inline,
         bool $delays,
         Dispatcher $events,
+        ?int $retryDeadline = null,
     ): void {
         $total = count($root->thread);
         $next = $position + 1;
@@ -165,7 +169,7 @@ final class ThreadChain
                 throw new PermanentException("The {$platform->value} driver has no threads.", $platform, FailureReason::Misconfigured);
             }
 
-            $job = self::job($driver, $platform, $root, $credentials, $previous->withMetadata([]), $key, $correlationId, $next, $rootPostId, $skipValidation);
+            $job = self::job($driver, $platform, $root, $credentials, $previous->withMetadata([]), $key, $correlationId, $next, $rootPostId, $skipValidation, $retryDeadline);
             $job->minDelay = $minDelay;
             $job->connection = $connection;
             $job->queue = $queue;

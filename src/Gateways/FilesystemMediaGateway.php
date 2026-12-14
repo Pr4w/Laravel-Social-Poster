@@ -103,6 +103,17 @@ class FilesystemMediaGateway extends LocalMediaGateway
         return $this->urls[$media] ??= $this->resolveUrl($media);
     }
 
+    /**
+     * The extensions a copy may keep (MEDIA_EXTENSIONS); anything else is
+     * stored as .bin.
+     *
+     * @return list<string>
+     */
+    public static function mediaExtensions(): array
+    {
+        return static::MEDIA_EXTENSIONS;
+    }
+
     /** The disk copies are written to. */
     public function rehostDisk(): string
     {

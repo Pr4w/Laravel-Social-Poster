@@ -18,6 +18,7 @@ use SocialPoster\Contracts\MediaInspector;
 use SocialPoster\Contracts\MediaTransformer;
 use SocialPoster\Enums\Platform;
 use SocialPoster\Gateways\LocalMediaGateway;
+use SocialPoster\Gateways\MediaPins;
 use SocialPoster\Idempotency\CacheIdempotencyStore;
 use SocialPoster\Idempotency\DatabaseIdempotencyStore;
 use SocialPoster\Idempotency\NullIdempotencyStore;
@@ -191,6 +192,26 @@ class SocialPosterServiceProvider extends ServiceProvider
                     ."still-running publish step or comment to a second worker, which then waits up to the job timeout for the step's "
                     .'lock before it runs (or is dropped once the first run handed the step over), so publishes and comments are '
                     .'delayed and can run twice. Raise retry_after above the timeout (or lower social.job_timeout and social.comment_timeout).';
+            }
+
+            $retryFor = $config->get('social.retry_for');
+            $ttl = $config->get('social.idempotency_ttl', 604800);
+
+            if (is_numeric($retryFor) && (int) $retryFor > 0) {
+                if (is_numeric($ttl) && (int) $ttl > 0 && (int) $retryFor >= (int) $ttl) {
+                    $warnings[] = "social.retry_for ({$retryFor}s) is not shorter than social.idempotency_ttl ({$ttl}s): a publish still "
+                        .'retrying late in its window has lost its idempotency record, so a re-dispatch of it can post twice. '
+                        .'Raise idempotency_ttl above retry_for.';
+                }
+
+                $gateway = $this->app->make(MediaGateway::class);
+
+                if ($config->get('social.media.pin', true) !== false && $gateway instanceof MediaGateway && MediaPins::forGateway($gateway) === null) {
+                    $warnings[] = 'social.retry_for is set, but remote media cannot be kept for the retries: that needs '
+                        .'FilesystemMediaGateway (rehost local_only or always) with a rehost disk, or social.media.pin_disk, '
+                        .'that serves absolute URLs. A late try fetches the source URL again, which fails once a signed URL '
+                        .'has expired. Set social.media.pin to false to silence this.';
+                }
             }
 
             foreach (['facebook', 'instagram'] as $platform) {

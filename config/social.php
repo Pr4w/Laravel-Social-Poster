@@ -58,6 +58,15 @@ return [
     'tries' => env('SOCIAL_TRIES', 5),
     'backoff' => [30, 120, 300, 900],
 
+    // Retry a passing failure (the 'retry' category: rate limits, 5xx,
+    // timeouts, network errors) for this many seconds instead of 'tries'
+    // times, on the backoff schedule above (its last value repeating), e.g.
+    // [60, 300, 900, 1800, 3600, 7200, 14400, 28800] over 86400 for a day.
+    // Counted from the publish's first run; ->retryUntil() sets it per post.
+    // Remote media are then copied once (media.pin). Keep it shorter than
+    // idempotency_ttl. Null or 0: 'tries' counts, as before.
+    'retry_for' => env('SOCIAL_RETRY_FOR'),
+
     // Seconds one run of the publish job may take. Null derives it per platform:
     // the longest upload slice (api.<platform>.upload_run_seconds, 240) plus the
     // longest single call (upload, publish or HTTP timeout) plus 120.
@@ -679,6 +688,16 @@ return [
         // Use temporaryUrl() for disk media (some platforms reject signed URLs).
         'temporary_urls' => false,
         'url_ttl' => 86400,
+        // With a retry window (retry_for, ->retryUntil()): copy each remote
+        // media once, at the publish's first run, and use the copy for every
+        // later try and thread reply, so a signed URL that expires (Notion,
+        // S3) is fetched once. Copies go to pin_disk (null = rehost_disk with
+        // FilesystemMediaGateway; not with rehost 'never') under
+        // {rehost_prefix}/pinned, only where that disk serves absolute URLs,
+        // kept until the window ends plus a day (social-poster:prune-temp).
+        // A media that cannot be copied keeps its source. false: never copy.
+        'pin' => true,
+        'pin_disk' => null,
     ],
 
     /*

@@ -93,6 +93,7 @@ class PublishThreadReplyJob extends PublishToConnectionJob
         string $parentId,
         bool $skipValidation = false,
         ?PostResult $parent = null,
+        ?int $retryDeadline = null,
     ): static {
         $job = new static(
             $platform,
@@ -109,6 +110,8 @@ class PublishThreadReplyJob extends PublishToConnectionJob
         $job->rootPostId = $rootPostId;
         $job->parentId = $parentId;
         $job->parent = $parent;
+        // The post's window: the thread's replies retry until it ends too.
+        $job->retryDeadline = $retryDeadline;
         $job->root = $root;
         $job->rootKey = $key !== null && $key !== '' ? $key : null;
         $job->skipReplyValidation = $skipValidation;
@@ -346,6 +349,7 @@ class PublishThreadReplyJob extends PublishToConnectionJob
             $inline ?? $this->job === null,
             ! $this->job instanceof SyncJob,
             $events,
+            $this->retryDeadline,
         );
     }
 }

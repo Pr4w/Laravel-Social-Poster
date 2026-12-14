@@ -531,6 +531,56 @@ sleeps on a platform. Large uploads run in slices (`api.<platform>.upload_run_se
 Job payloads are encrypted when `social.encrypt_jobs` is on (default) and the app has a key, because
 they carry credentials. Dispatch `Credentials::ref()` to keep tokens out entirely.
 
+### Retrying over a day
+
+By default a temporary failure is retried `social.tries` (5) times, on `social.backoff`
+([30, 120, 300, 900] s), so about 20 minutes. To keep a passing failure from ending the publish,
+retry it for a while instead:
+
+```php
+// config/social.php
+'retry_for' => 86400,                                        // a day, from the publish's first run
+'backoff'   => [60, 300, 900, 1800, 3600, 7200, 14400, 28800], // the last value repeats
+```
+
+```php
+SocialPoster::on('instagram')->...->retryUntil(now()->setTime(18, 0))->post(); // per post, instead
+```
+
+- Only the `retry` category gets the window (rate limits, 5xx, timeouts, network errors). Everything
+  else keeps `social.tries`, counted apart from the window's retries, or stays final. That includes a
+  failure that may have published (`verify`), and the repeat of a create whose answer was lost. That
+  repeat looks the post up at most 15 minutes later (`RECOVERY_RETRY_DELAY`), never after a
+  window-length wait.
+- Each wait is the longer of the platform's `Retry-After` (however long) and the schedule, so a
+  `Retry-After: 0` never turns into a loop. The wait does not count against the processing deadline.
+  A step that retried through the window ends with it: `PostFailed` with the platform's reason, and
+  context `retry_window_passed` and `retry_until`. A step whose failures start after the window,
+  such as a status poll of a post created near the end, keeps `social.tries`. A moment already past
+  means no window.
+- `PostRetrying` carries `nextRetryAt` and `retryUntil` ("we try again at 14:00, until tomorrow 9:00").
+- During a wait the publish keeps its claim on the key: the same post sent again steps aside
+  (`PostDeduplicated`) instead of starting a second chain.
+- **Remote media are fetched once.** At the publish's first run, each remote media is copied to
+  `social.media.pin_disk`. That includes a video's thumbnail and the media of its thread replies. By
+  default the disk is FilesystemMediaGateway's rehost disk, which serves the copy by URL, so
+  TikTok's verified domain must be that disk's.
+  - Every later try, restart, continuation and thread reply of that publish uses the copy, so a
+    signed URL that expires after an hour (Notion, S3) is no problem.
+  - A media that cannot be copied keeps its source, as without a window: a download that times out,
+    or a disk without absolute URLs. With `rehost = never`, nothing is copied.
+  - `social-poster:prune-temp` deletes the copies a day after the window ends, never before.
+  - Thumbnails set in platform options are not copied.
+  - `social.media.pin = false` turns all this off. A boot warning says when copies cannot be made.
+- Keep `social.idempotency_ttl` (7 days) longer than the window; a boot warning says when it is not.
+- The waits are delayed continuations. With database and redis queues, raise
+  `social.max_recheck_after` (900 s) to the longest wait. SQS cannot delay a message more than
+  15 minutes, so there the package chains the wait: one short run every 15 minutes, which never
+  calls the platform.
+- `postNow()` keeps its in-process retries (below). Its hand-off to the queue keeps `retryUntil()`,
+  and starts `retry_for` from the `postNow()` call. Text replies and first comments keep their own
+  retries (`social.comment_tries`); a reply with media gets the post's window.
+
 ### `postNow()`
 
 Publishes in-process and returns one `PostResult` per platform, whatever happens to the others.
